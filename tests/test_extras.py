@@ -202,3 +202,22 @@ class TestPreempt:
             await wait_terminal(client, long_job["job_id"])
             await d.stop()
         run(scenario())
+
+
+class TestPredictOp:
+    def test_predict_reports_queue_position_and_no_job_row(self, tmp_path):
+        async def scenario():
+            d = boot(tmp_path)
+            await d.start()
+            client = AsyncClient(tmp_path / "gw.sock")
+            before = await client.request("list")
+            resp = await client.request("predict", spec={
+                "cmd": ["true"], "priority": 0, "estimated_vram_gb": 2.0,
+                "client": "test"})
+            assert resp["ok"]
+            assert resp["queue_position"] == 0
+            assert resp["predicted_vram_gb"] == 2.0
+            after = await client.request("list")
+            assert after["jobs"] == before["jobs"]
+            await d.stop()
+        run(scenario())

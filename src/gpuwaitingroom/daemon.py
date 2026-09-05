@@ -121,6 +121,8 @@ class Daemon:
                 return await self.op_logs(writer, req)
             elif op == "gpu":
                 await self._respond(writer, self.op_gpu(req))
+            elif op == "predict":
+                await self._respond(writer, self.op_predict(req))
             elif op == "version":
                 await self._respond(writer, {"ok": True, "version": __version__})
             else:
@@ -235,6 +237,41 @@ class Daemon:
             "ring": list(self._ring),
             "reclaim": reclaim,
             "thermal_hold": self._thermal_hold_active(),
+        }
+
+    def op_predict(self, req: dict) -> dict:
+        """Dry-run admission estimate; inserts no job row."""
+        try:
+            spec = JobSpec.from_dict(req["spec"])
+        except (KeyError, TypeError):
+            return {"ok": False, "error": "spec object required"}
+        err = spec.validate()
+        if err:
+            return {"ok": False, "error": err}
+        now = time.time()
+        fp = telemetry.fingerprint_of(spec.cmd) if spec.cmd else ""
+        predicted_vram = spec.estimated_vram_gb
+        if predicted_vram is None and fp:
+            predicted_vram, _ = telemetry.predict_peak(self.db, fp)
+        waiting = self.db.list_jobs(state=WAITING)
+        ahead = [j for j in _pick_order(waiting, now)
+                 if effective_priority(j, now) >= spec.priority]
+        wait_s = 0.0
+        for j in ahead:
+            jfp = telemetry.fingerprint_of(j.spec.cmd) if j.spec.cmd else ""
+            wait_s += (telemetry.predict_wall(self.db, jfp) if jfp else None) or 0.0
+        running = [j for j in self.db.active_jobs() if j.state == RUNNING]
+        if running:
+            rj = running[0]
+            rfp = telemetry.fingerprint_of(rj.spec.cmd) if rj.spec.cmd else ""
+            rwall = (telemetry.predict_wall(self.db, rfp) if rfp else None) or 0.0
+            elapsed = now - rj.started_at if rj.started_at else 0.0
+            wait_s += max(0.0, rwall - elapsed)
+        return {
+            "ok": True,
+            "queue_position": len(ahead) + (1 if running else 0),
+            "predicted_start_s": wait_s,
+            "predicted_vram_gb": predicted_vram,
         }
 
     async def op_cancel(self, req: dict) -> dict:

@@ -142,7 +142,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="gpu-wait")
     sub = p.add_subparsers(dest="command", required=True)
 
-    _add_submit_args(sub.add_parser("submit"))
+    sp = sub.add_parser("submit")
+    _add_submit_args(sp)
+    sp.add_argument("--dry-run", action="store_true",
+                    help="print the predicted queue position/start/VRAM; submit nothing")
     _add_submit_args(sub.add_parser("run"))
 
     sp = sub.add_parser("status")
@@ -182,6 +185,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 def cmd_submit(client: Client, args: argparse.Namespace) -> int:
     args.cmd = _strip_cmd(args.cmd)
+    if getattr(args, "dry_run", False):
+        resp = client.request("predict", spec=_build_spec(args))
+        if args.json:
+            print(json.dumps(resp, indent=2))
+        else:
+            print(f"queue_position: {resp['queue_position']}")
+            print(f"predicted_start_s: {resp['predicted_start_s']:.1f}")
+            print(f"predicted_vram_gb: {resp['predicted_vram_gb']}")
+        return 0
     resp = client.request("submit", spec=_build_spec(args))
     if args.json:
         print(json.dumps(resp, indent=2))
