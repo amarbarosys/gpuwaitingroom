@@ -64,3 +64,6 @@ STATE_WRITE_S = 2.0
 
 def default_state_json() -> Path:
     return xdg_runtime_dir() / "gpu-waiting-room" / "state.json"
+
+# declared VRAM for a shared job with no --vram and no fingerprint history
+DEFAULT_DECLARED_GB = 8.0

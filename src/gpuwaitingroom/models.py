@@ -35,6 +35,7 @@ class JobSpec:
     env: dict[str, str] = field(default_factory=dict)
     client: str = "cli"
     preemptible: bool = False
+    shared: bool = False  # may co-run with other shared jobs when declared VRAM fits
     deadline: float | None = None
     after: str | None = None
     after_success: bool = False

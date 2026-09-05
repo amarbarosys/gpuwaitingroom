@@ -41,7 +41,7 @@ Request: `{"op": "submit", "spec": {...}}`.
 | `cwd` | `str` | working directory |
 | `env` | `dict[str,str]` | extra env, wins over `DEFAULT_GPU_ENV` |
 | `client` | `str` | free-form client tag, default `cli` |
-| `preemptible` | `bool` | may be SIGSTOPped by a priority>=90 arrival |
+| `preemptible`, `shared` (bool, co-run with other shared jobs when declared VRAM fits) | `bool` | may be SIGSTOPped by a priority>=90 arrival |
 | `deadline` | `float` (epoch s) | effective priority jumps +10000 once time left <= predicted wall |
 | `after` | `str` (job id) | wait until this job is terminal |
 | `after_success` | `bool` | with `after`, fail this job if the parent didn't succeed |
@@ -122,3 +122,4 @@ Response: `{"ok": true, "queue_position": int, "predicted_start_s": float, "pred
 ## `version`
 
 Request: `{"op": "version"}`. Response: `{"ok": true, "version": "0.1.0"}`.
+`gpu` also returns `budget_bytes` and `declared_bytes`.

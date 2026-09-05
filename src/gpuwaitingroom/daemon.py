@@ -180,6 +180,7 @@ class Daemon:
             "timeout_s": job.spec.timeout_s,
             "deadline": job.spec.deadline,
             "preemptible": job.spec.preemptible,
+            "shared": job.spec.shared,
             "after": job.spec.after,
             "client": job.spec.client,
             "lease_holder": job.spec.lease_holder,
@@ -237,6 +238,9 @@ class Daemon:
             "ring": list(self._ring),
             "reclaim": reclaim,
             "thermal_hold": self._thermal_hold_active(),
+            "budget_bytes": self._budget_bytes(),
+            "declared_bytes": sum(self._declared_bytes(j) for j in self.db.active_jobs()
+                                  if j.state == RUNNING),
         }
 
     def op_predict(self, req: dict) -> dict:
@@ -516,6 +520,9 @@ class Daemon:
         transition(self.db, job.id, RECLAIMING, msg=msg)
 
     def _step_reclaim(self, job: Job):
+        if any(a.state == RUNNING for a in self.db.active_jobs()):
+            self._finalize(job)  # others still hold the card; nothing to compare
+            return
         if job.end_state is None:
             self._force_terminal(job, FAILED, "daemon restart during reclaim")
             return
@@ -634,9 +641,13 @@ class Daemon:
         waiting = [j for j in waiting if not self._dep_blocked(j)]
         boosts = self._boosts(now)
         if active:
-            self._try_preempt(active, waiting, now, boosts)
-            return
-        job = pick_next(waiting, now, boosts)
+            if self._try_preempt(active, waiting, now, boosts):
+                return
+            job = pick_next(waiting, now, boosts)
+            if job is None or not self._fits_alongside(job, active):
+                return
+        else:
+            job = pick_next(waiting, now, boosts)
         if job is None:
             if self._idle_since is None:
                 self._idle_since = time.monotonic()
@@ -655,6 +666,31 @@ class Daemon:
         self._idle_since = None
         self._idle_fired = False
         self._start_job(job)
+
+    # ---- shared admission (one rule for residents, leases and concurrency)
+
+    def _declared_bytes(self, job: Job) -> int:
+        est = job.spec.estimated_vram_gb
+        if est is None and job.spec.cmd:
+            est, _ = telemetry.predict_peak(self.db, telemetry.fingerprint_of(job.spec.cmd))
+        if est is None:
+            est = config.DEFAULT_DECLARED_GB
+        return int(est * 1024**3)
+
+    def _budget_bytes(self) -> int | None:
+        total = self._latest_sample.get("vram_total") if self._latest_sample else None
+        if total is None:
+            return None
+        return total - (self._baseline_bytes or 0) - config.RECLAIM_SLACK_BYTES
+
+    def _fits_alongside(self, job: Job, active: list[Job]) -> bool:
+        """A shared job joins running shared jobs when declared VRAM fits the budget."""
+        if not job.spec.shared or not all(a.spec.shared and a.state == RUNNING for a in active):
+            return False
+        budget = self._budget_bytes()
+        if budget is None:
+            return False
+        return self._declared_bytes(job) + sum(self._declared_bytes(a) for a in active) <= budget
 
     def _try_preempt(self, active: list[Job], waiting: list[Job], now: float,
                       boosts: dict[str, int]) -> bool:

@@ -68,3 +68,19 @@ Every job also gets `GPU_WAITING_ROOM_JOB=<job_id>`,
 ```sh
 uv run pytest -q
 ```
+
+## Shared jobs: residents, leases, concurrency
+
+One rule covers all three. A job submitted with `--shared` may run alongside other
+shared jobs when the declared VRAM of everything running plus its own fits under
+`vram_total - baseline - 512 MiB`. Declared VRAM comes from `--vram`, else from
+fingerprint history, else 8 GB. A job without `--shared` keeps the card to itself.
+
+- **Resident service** (always on): `gpu-wait run --shared --vram 2 -- llama-server ...`
+- **Lease** (warm ComfyUI): the process lifetime is the lease.
+  `gpu-wait run --shared --vram 4 -- python main.py` keeps ComfyUI resident;
+  `gpu-wait run --shared --vram 12 -- tools/comfy-submit.sh workflow.json` holds
+  VRAM for one workflow and frees weights on exit.
+- **Concurrency** needs nothing else: two shared jobs that fit run together.
+
+`gpu-wait gpu` reports `budget_bytes` and `declared_bytes`.

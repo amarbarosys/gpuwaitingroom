@@ -74,6 +74,8 @@ def _build_spec(args: argparse.Namespace) -> dict:
         spec["env"] = _parse_env_args(args.env)
     if args.preemptible:
         spec["preemptible"] = True
+    if args.shared:
+        spec["shared"] = True
     if args.deadline is not None:
         spec["deadline"] = args.deadline
     if args.after:
@@ -130,6 +132,8 @@ def _add_submit_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--cwd", default=None)
     sp.add_argument("--env", action="append", default=[])
     sp.add_argument("--preemptible", action="store_true")
+    sp.add_argument("--shared", action="store_true",
+                    help="co-run with other --shared jobs when declared VRAM fits (residents, leases)")
     sp.add_argument("--deadline", type=float, default=None)
     sp.add_argument("--after", default=None)
     sp.add_argument("--after-success", action="store_true")
