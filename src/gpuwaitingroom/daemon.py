@@ -14,9 +14,10 @@ import os
 import signal
 import sys
 import time
+from collections import deque
 from pathlib import Path
 
-from gpuwaitingroom import __version__, config, runner
+from gpuwaitingroom import __version__, config, runner, telemetry
 from gpuwaitingroom.db import DB, acquire_daemon_lock, new_job_id
 from gpuwaitingroom.models import (CANCELLED, FAILED, RECLAIMING, RUNNING,
                                    STARTING, SUCCEEDED, TERMINAL, WAITING, Job,
@@ -35,7 +36,9 @@ class Daemon:
     def __init__(self, *, db_path=None, socket_path=None, runs_dir=None,
                  tick_s: float = config.TICK_S, strict_reclaim: bool = False,
                  reclaim_timeout_s: float = config.RECLAIM_TIMEOUT_S,
-                 thermal_max_c: float | None = None, on_idle: str | None = None):
+                 thermal_max_c: float | None = None, on_idle: str | None = None,
+                 card_dir: str | None = None,
+                 sample_interval_s: float = config.SAMPLE_INTERVAL_S):
         self.db_path = Path(db_path or config.default_db())
         self.socket_path = Path(socket_path or config.default_socket())
         self.runs_dir = Path(runs_dir or config.default_runs_dir())
@@ -44,6 +47,8 @@ class Daemon:
         self.reclaim_timeout_s = reclaim_timeout_s
         self.thermal_max_c = thermal_max_c
         self.on_idle_cmd = on_idle
+        self._card_dir_override = card_dir
+        self.sample_interval_s = sample_interval_s
         self.db: DB | None = None
         self._lock_fd: int | None = None
         self._server = None
@@ -63,6 +68,25 @@ class Daemon:
         self._preempted: list[str] = []
         # waiting jobs notified as dependency-blocked (phase 10d)
         self._dep_notified: set[str] = set()
+        # telemetry (Phase 2): sampler, ring, baseline, per-job peak tracking
+        self._sampler: telemetry.Sampler | None = None
+        self._telemetry_enabled = False
+        self._ring: deque = deque(
+            maxlen=max(1, int(config.RING_MINUTES * 60 / sample_interval_s)))
+        self._latest_sample: dict | None = None
+        self._last_sample_time: float | None = None
+        self._baseline_bytes: int | None = None
+        self._baseline_samples: list[int] = []
+        self._collecting_baseline = True
+        self._idle_since: float | None = None
+        self._kfd_baseline: set[int] = set()
+        self._peaks: dict[str, float] = {}
+        # job_id -> {"leftovers": [...], "vram_delta_gb": float} for the last
+        # failed reclaim readiness check (feeds the enhanced timeout warning
+        # and the `gpu` op's reclaim payload)
+        self._reclaim_info: dict[str, dict] = {}
+        # waiting jobs already notified about a thermal hold (one event, not spam)
+        self._thermal_notified: set[str] = set()
 
     # ------------------------------------------------------------------ ops
 
@@ -87,6 +111,8 @@ class Daemon:
                 await self._respond(writer, await self.op_wait(req))
             elif op == "logs":
                 return await self.op_logs(writer, req)
+            elif op == "gpu":
+                await self._respond(writer, self.op_gpu(req))
             elif op == "version":
                 await self._respond(writer, {"ok": True, "version": __version__})
             else:
@@ -174,6 +200,34 @@ class Daemon:
             rows.append(p)
         return {"ok": True, "jobs": rows,
                 "queue_depth": len([j for j in all_jobs if j.state == WAITING])}
+
+    def op_gpu(self, req: dict) -> dict:
+        sample = self._latest_sample or {}
+        temp_milli = sample.get("temp_milli")
+        power = sample.get("power_watts")
+        reclaiming = [j for j in self.db.active_jobs() if j.state == RECLAIMING]
+        rjob = reclaiming[0] if reclaiming else None
+        info = self._reclaim_info.get(rjob.id, {}) if rjob else {}
+        reclaim = {
+            "active": rjob is not None,
+            "job_id": rjob.id if rjob else None,
+            "leftovers": info.get("leftovers", []),
+            "vram_delta_gb": info.get("vram_delta_gb"),
+            "hold": bool(rjob and self.strict_reclaim and rjob.id in self._reclaim_warned),
+        }
+        return {
+            "ok": True,
+            "ts": time.time(),
+            "vram_used": sample.get("vram_used"),
+            "vram_total": sample.get("vram_total"),
+            "busy_percent": sample.get("busy_percent"),
+            "temp_c": round(temp_milli / 1000, 1) if temp_milli is not None else None,
+            "power_w": round(power, 1) if power is not None else None,
+            "baseline_bytes": self._baseline_bytes,
+            "ring": list(self._ring),
+            "reclaim": reclaim,
+            "thermal_hold": self._thermal_hold_active(),
+        }
 
     async def op_cancel(self, req: dict) -> dict:
         job = self.db.get_job(req["job_id"])
@@ -265,6 +319,11 @@ class Daemon:
             raise DaemonError(f"another daemon holds {self.db_path}")
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        card_dir = (self._card_dir_override if self._card_dir_override is not None
+                    else telemetry.detect_card_dir())
+        self._sampler = telemetry.Sampler(card_dir)
+        self._telemetry_enabled = not self._sampler.disabled
+        self._kfd_baseline = telemetry.kfd_holder_pids()
         self._recover()
         if self.socket_path.exists():
             self.socket_path.unlink()  # we hold the lock: any socket is stale
@@ -283,7 +342,8 @@ class Daemon:
 
     async def run_forever(self):
         await self.start()
-        await self._stopped.wait()
+        await self._stopping.wait()
+        await self.stop()
 
     def request_stop(self):
         if not self._stopping.is_set():
@@ -345,6 +405,7 @@ class Daemon:
 
     def _tick(self):
         now = time.time()
+        self._maybe_sample()
         for job in self.db.active_jobs():
             if job.state == RUNNING and job.kind == "job":
                 self._supervise(job, now)
@@ -417,29 +478,102 @@ class Daemon:
         if self._reclaim_ready(job):
             self._finalize(job)
         elif elapsed > self.reclaim_timeout_s:
+            info = self._reclaim_info.get(job.id, {})
+            detail = (f"leftover kfd pids {info.get('leftovers', [])}, "
+                     f"vram_delta {info.get('vram_delta_gb')} GB")
             if self.strict_reclaim:
                 if job.id not in self._reclaim_warned:
                     self._reclaim_warned.add(job.id)
                     self.db.add_event(job.id, RECLAIMING,
-                                      "reclaim hold active (--strict-reclaim)")
+                                      f"reclaim hold active (--strict-reclaim); {detail}")
                 return
             if job.id not in self._reclaim_warned:
                 self._reclaim_warned.add(job.id)
                 self.db.add_event(job.id, RECLAIMING,
-                                  "reclaim timeout; proceeding")
+                                  f"reclaim timeout; proceeding; {detail}")
             self._finalize(job)
 
+    # ---- telemetry (Phase 2)
+
+    def _maybe_sample(self):
+        if not self._telemetry_enabled:
+            return
+        mono = time.monotonic()
+        if (self._last_sample_time is not None
+                and mono - self._last_sample_time < self.sample_interval_s):
+            return
+        self._last_sample_time = mono
+        sample = self._sampler.sample()
+        self._latest_sample = sample
+        used = sample.get("vram_used")
+        if used is None:
+            return
+        self._ring.append({"ts": time.time(), "used": used})
+
+        active = bool(self.db.active_jobs())
+        if (self._idle_since is not None and self._baseline_bytes is not None
+                and not self._collecting_baseline
+                and mono - self._idle_since >= config.IDLE_REMEASURE_S):
+            self._collecting_baseline = True
+            self._baseline_samples = []
+            self._idle_since = mono
+        if not active and self._collecting_baseline:
+            self._baseline_samples.append(used)
+            if len(self._baseline_samples) >= 10:
+                self._baseline_bytes = telemetry.median(self._baseline_samples)
+                self._kfd_baseline = telemetry.kfd_holder_pids()
+                self._collecting_baseline = False
+                self._baseline_samples = []
+
+        baseline = self._baseline_bytes if self._baseline_bytes is not None else used
+        for job in self.db.active_jobs():
+            if job.state == RUNNING and job.kind == "job":
+                delta = max(0, used - baseline)
+                self._peaks[job.id] = max(self._peaks.get(job.id, 0), delta)
+
+    def _thermal_hold_active(self) -> bool:
+        if not self._telemetry_enabled or not self._latest_sample:
+            return False
+        temp_milli = self._latest_sample.get("temp_milli")
+        if temp_milli is None:
+            return False
+        threshold_c = (self.thermal_max_c if self.thermal_max_c is not None
+                       else config.THERMAL_MAX_MILLI / 1000)
+        return temp_milli >= threshold_c * 1000
+
     def _reclaim_ready(self, job: Job) -> bool:
-        """VRAM hygiene holds. Phase 2 replaces this with sysfs + kfd checks."""
-        return True
+        """VRAM hygiene: sampled vram back at baseline and no leftover kfd holders."""
+        if not self._telemetry_enabled or self._baseline_bytes is None:
+            return True
+        sample = self._sampler.sample()
+        used = sample.get("vram_used")
+        if used is None:
+            return True
+        vram_ok = used <= self._baseline_bytes + config.RECLAIM_SLACK_BYTES
+        holders = telemetry.kfd_holder_pids()
+        leftovers = holders - self._kfd_baseline
+        ready = vram_ok and not leftovers
+        if ready:
+            self._reclaim_info.pop(job.id, None)
+        else:
+            self._reclaim_info[job.id] = {
+                "leftovers": sorted(leftovers),
+                "vram_delta_gb": round(max(0, used - self._baseline_bytes) / 1024**3, 3),
+            }
+        return ready
 
     def _finalize(self, job: Job):
         end = job.end_state or FAILED
         now = time.time()
         wall = (now - job.started_at) if job.started_at else None
+        if job.id in self._peaks:
+            peak_gb = round(self._peaks.pop(job.id) / 1024**3, 3)
+            self.db.update_job(job.id, peak_vram_gb=peak_gb)
         self.db.update_job(job.id, state=end, ended_at=now, wall_s=wall)
         self._reclaim_since.pop(job.id, None)
         self._reclaim_warned.discard(job.id)
+        self._reclaim_info.pop(job.id, None)
+        self._thermal_notified.discard(job.id)
         self.db.add_event(job.id, end,
                           f"finalized; wall {wall:.1f}s" if wall else "finalized")
         self._write_result(job.id, end)
@@ -456,8 +590,18 @@ class Daemon:
         waiting = [j for j in waiting if not self._dep_blocked(j)]
         job = pick_next(waiting, now, self._boosts(now))
         if job is None:
+            if self._idle_since is None:
+                self._idle_since = time.monotonic()
             self._after_idle(now)
             return
+        if self._thermal_hold_active():
+            if job.id not in self._thermal_notified:
+                self._thermal_notified.add(job.id)
+                temp_c = round(self._latest_sample["temp_milli"] / 1000, 1)
+                self.db.add_event(job.id, WAITING, f"thermal hold: {temp_c}C")
+            return
+        self._thermal_notified.discard(job.id)
+        self._idle_since = None
         self._start_job(job)
 
     def _start_job(self, job: Job):
@@ -475,6 +619,20 @@ class Daemon:
             self.db.update_job(job.id, started_at=now)
             transition(self.db, job.id, RUNNING, msg="lease granted")
             return
+        fp = telemetry.fingerprint_of(job.spec.cmd) if job.spec.cmd else ""
+        estimate = job.spec.estimated_vram_gb
+        if estimate is None and fp:
+            predicted, n = telemetry.predict_peak(self.db, fp)
+            if predicted is not None:
+                estimate = predicted
+                self.db.add_event(job.id, STARTING,
+                                  f"estimated {predicted:.3f} GB from history ({n} runs)")
+        if estimate is not None and self._latest_sample:
+            vram_used = self._latest_sample.get("vram_used")
+            vram_total = self._latest_sample.get("vram_total")
+            if (vram_used is not None and vram_total is not None
+                    and vram_used + estimate * 1024**3 > vram_total):
+                self.db.add_event(job.id, STARTING, "admitted_with_deficit")
         try:
             proc = runner.launch(job.spec, job.id, run_dir)
         except Exception as exc:
@@ -484,7 +642,10 @@ class Daemon:
             self._after_terminal(job.id, FAILED)
             return
         self._procs[job.id] = proc
-        self.db.update_job(job.id, pid=proc.pid, pgid=proc.pid, started_at=now)
+        update = {"pid": proc.pid, "pgid": proc.pid, "started_at": now}
+        if fp:
+            update["fingerprint"] = fp
+        self.db.update_job(job.id, **update)
         transition(self.db, job.id, RUNNING, msg=f"spawned pid {proc.pid}")
 
     # ---- seams filled by later phases
