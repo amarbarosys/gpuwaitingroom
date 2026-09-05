@@ -1,0 +1,378 @@
+"""`gpu-wait` command line client.
+
+Note: `logs`/follow live-printing needs chunks handed to the caller as they
+arrive; `protocol.Client.stream` only returns once the whole NDJSON stream is
+done, so this module talks the same wire framing directly via `_iter_stream`
+instead of reusing that method.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import sys
+import time
+from datetime import datetime
+
+from gpuwaitingroom import config
+from gpuwaitingroom.protocol import Client, RPCError, encode
+
+STATES = ("waiting", "running", "succeeded", "failed", "cancelled", "reclaiming")
+DEFAULT_LIST_STATES = ("waiting", "running", "reclaiming")
+
+
+def fmt_age(ts: float | None) -> str:
+    if ts is None:
+        return "-"
+    s = max(0, int(time.time() - ts))
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h:
+        return f"{h}h{m}m{sec}s"
+    if m:
+        return f"{m}m{sec}s"
+    return f"{sec}s"
+
+
+def fmt_dt(ts: float | None) -> str:
+    if ts is None:
+        return "-"
+    return datetime.fromtimestamp(ts).isoformat(sep=" ", timespec="seconds")
+
+
+def _parse_env_args(pairs: list[str]) -> dict[str, str]:
+    env = {}
+    for p in pairs:
+        if "=" not in p:
+            raise SystemExit(f"gpu-wait: invalid --env value {p!r} (expected K=V)")
+        k, v = p.split("=", 1)
+        env[k] = v
+    return env
+
+
+def _strip_cmd(raw: list[str]) -> list[str]:
+    if raw and raw[0] == "--":
+        return raw[1:]
+    return raw
+
+
+def _build_spec(args: argparse.Namespace) -> dict:
+    spec: dict = {
+        "cmd": args.cmd,
+        "priority": args.priority,
+        "client": os.environ.get("GPUWR_CLIENT", "cli"),
+    }
+    if args.vram is not None:
+        spec["estimated_vram_gb"] = args.vram
+    if args.timeout is not None:
+        spec["timeout_s"] = args.timeout
+    if args.cwd:
+        spec["cwd"] = args.cwd
+    if args.env:
+        spec["env"] = _parse_env_args(args.env)
+    if args.preemptible:
+        spec["preemptible"] = True
+    if args.deadline is not None:
+        spec["deadline"] = args.deadline
+    if args.after:
+        spec["after"] = args.after
+    if args.after_success:
+        spec["after_success"] = True
+    if args.cois_task:
+        spec["cois_task"] = args.cois_task
+    return spec
+
+
+def _follow_logs(socket_path, job_id: str):
+    """Like `_iter_stream(..., "logs", follow=True)` but retries while the
+    job is still queued (no run_dir yet -> daemon answers "no log output
+    yet" instead of streaming)."""
+    while True:
+        try:
+            yield from _iter_stream(socket_path, "logs", job_id=job_id, follow=True)
+            return
+        except RPCError as exc:
+            if str(exc) != "no log output yet":
+                raise
+            time.sleep(0.2)
+
+
+def _iter_stream(socket_path, op: str, **kw):
+    """Yield each NDJSON response dict as it arrives (true live streaming)."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(str(socket_path))
+    try:
+        s.sendall(encode({"op": op, **kw}))
+        f = s.makefile("rb")
+        while True:
+            line = f.readline()
+            if not line:
+                raise RPCError("connection closed")
+            msg = json.loads(line)
+            if not msg.get("ok"):
+                raise RPCError(msg.get("error", "unknown error"))
+            yield msg
+            if msg.get("done"):
+                return
+    finally:
+        s.close()
+
+
+# ------------------------------------------------------------------ parser
+
+
+def _add_submit_args(sp: argparse.ArgumentParser) -> None:
+    sp.add_argument("--priority", type=int, default=0)
+    sp.add_argument("--vram", type=float, default=None)
+    sp.add_argument("--timeout", type=float, default=None)
+    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--env", action="append", default=[])
+    sp.add_argument("--preemptible", action="store_true")
+    sp.add_argument("--deadline", type=float, default=None)
+    sp.add_argument("--after", default=None)
+    sp.add_argument("--after-success", action="store_true")
+    sp.add_argument("--cois-task", default=None)
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("cmd", nargs=argparse.REMAINDER)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="gpu-wait")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    _add_submit_args(sub.add_parser("submit"))
+    _add_submit_args(sub.add_parser("run"))
+
+    sp = sub.add_parser("status")
+    sp.add_argument("job_id")
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("list")
+    sp.add_argument("--state", choices=STATES, default=None)
+    sp.add_argument("--all", action="store_true")
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("logs")
+    sp.add_argument("job_id")
+    sp.add_argument("-f", "--follow", action="store_true")
+    sp.add_argument("--tail", type=int, default=100)
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("cancel")
+    sp.add_argument("job_id")
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("wait")
+    sp.add_argument("job_id")
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("version")
+    sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("gpu")
+    sp.add_argument("--json", action="store_true")
+
+    return p
+
+
+# ------------------------------------------------------------------ commands
+
+
+def cmd_submit(client: Client, args: argparse.Namespace) -> int:
+    args.cmd = _strip_cmd(args.cmd)
+    resp = client.request("submit", spec=_build_spec(args))
+    if args.json:
+        print(json.dumps(resp, indent=2))
+    else:
+        print(resp["job_id"])
+    return 0
+
+
+def cmd_run(client: Client, socket_path, args: argparse.Namespace) -> int:
+    args.cmd = _strip_cmd(args.cmd)
+    if os.environ.get("GPU_WAITING_ROOM_JOB"):
+        env = dict(os.environ)
+        if args.env:
+            env.update(_parse_env_args(args.env))
+        if args.cwd:
+            try:
+                os.chdir(args.cwd)
+            except OSError as exc:
+                print(f"gpu-wait: {exc}", file=sys.stderr)
+                return 126
+        try:
+            os.execvpe(args.cmd[0], args.cmd, env)
+        except OSError as exc:
+            print(f"gpu-wait: {args.cmd[0]}: {exc}", file=sys.stderr)
+            return 126
+
+    resp = client.request("submit", spec=_build_spec(args))
+    job_id = resp["job_id"]
+    for msg in _follow_logs(socket_path, job_id):
+        text = msg.get("text")
+        if text:
+            sys.stdout.write(text)
+            sys.stdout.flush()
+    result = client.request("wait", job_id=job_id)
+    if args.json:
+        print(json.dumps(result, indent=2))
+    state = result.get("state")
+    if state in ("failed", "cancelled"):
+        err = result.get("error")
+        msg = f"gpu-wait: job {job_id} {state}"
+        if err:
+            msg += f": {err}"
+        print(msg, file=sys.stderr)
+    exit_code = result.get("exit_code")
+    if exit_code is not None:
+        return exit_code
+    return 0 if state == "succeeded" else 1
+
+
+def cmd_status(client: Client, args: argparse.Namespace) -> int:
+    resp = client.request("status", job_id=args.job_id)
+    if args.json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    job, events = resp["job"], resp["events"]
+    print(f"id:        {job['id']}")
+    print(f"state:     {job['state']}")
+    print(f"priority:  {job['priority']} -> {job['effective_priority']}")
+    print(f"cmd:       {job['cmd']}")
+    print(f"submitted: {fmt_dt(job['submitted_at'])}")
+    print(f"started:   {fmt_dt(job['started_at'])}")
+    print(f"ended:     {fmt_dt(job['ended_at'])}")
+    print(f"exit_code: {job['exit_code']}")
+    if job.get("error"):
+        print(f"error:     {job['error']}")
+    print(f"run_dir:   {job['run_dir']}")
+    if job.get("peak_vram_gb") is not None:
+        print(f"peak_vram: {job['peak_vram_gb']:.2f} GB")
+    if job.get("wall_s") is not None:
+        print(f"wall:      {job['wall_s']:.1f}s")
+    if events:
+        print("events:")
+        for e in events:
+            print(f"  {fmt_dt(e['ts'])}  {e['state']:<12}{e['msg']}")
+    return 0
+
+
+def cmd_list(client: Client, args: argparse.Namespace) -> int:
+    resp = client.request("list", **({"state": args.state} if args.state else {}))
+    if args.json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    jobs = resp["jobs"]
+    if not args.state and not args.all:
+        jobs = [j for j in jobs if j["state"] in DEFAULT_LIST_STATES]
+    if not jobs:
+        print("(no jobs)")
+        return 0
+    print(f"{'POS':>4} {'ID':<10} {'STATE':<11} {'PRIO':>9} {'KIND':<5} "
+          f"{'AGE':>8} {'CLIENT':<8} CMD")
+    for j in jobs:
+        pos = j["queue_position"]
+        prio = f"{j['priority']}->{j['effective_priority']}"
+        cmd = (j.get("cmd") or "")[:60]
+        print(f"{pos if pos is not None else '-':>4} {j['id']:<10} "
+              f"{j['state']:<11} {prio:>9} {j['kind']:<5} "
+              f"{fmt_age(j['submitted_at']):>8} {j['client']:<8} {cmd}")
+    return 0
+
+
+def cmd_logs(client: Client, socket_path, args: argparse.Namespace) -> int:
+    stream = (_follow_logs(socket_path, args.job_id) if args.follow else
+              _iter_stream(socket_path, "logs", job_id=args.job_id, tail=args.tail))
+    for msg in stream:
+        if msg.get("done"):
+            break
+        if args.json:
+            print(json.dumps(msg))
+        else:
+            text = msg.get("text")
+            if text:
+                sys.stdout.write(text)
+                sys.stdout.flush()
+    return 0
+
+
+def cmd_cancel(client: Client, args: argparse.Namespace) -> int:
+    resp = client.request("cancel", job_id=args.job_id)
+    if args.json:
+        print(json.dumps(resp, indent=2))
+    else:
+        print(resp["state"])
+    return 0
+
+
+def cmd_wait(client: Client, args: argparse.Namespace) -> int:
+    resp = client.request("wait", job_id=args.job_id)
+    if args.json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    parts = f"{args.job_id} {resp.get('state')}"
+    started, ended = resp.get("started_at"), resp.get("ended_at")
+    if started is not None and ended is not None:
+        parts += f" in {ended - started:.1f}s"
+    exit_code = resp.get("exit_code")
+    if exit_code is not None:
+        parts += f" (exit {exit_code})"
+    print(parts)
+    return 0
+
+
+def cmd_version(client: Client, args: argparse.Namespace) -> int:
+    resp = client.request("version")
+    if args.json:
+        print(json.dumps(resp, indent=2))
+    else:
+        print(resp["version"])
+    return 0
+
+
+def cmd_gpu(client: Client, args: argparse.Namespace) -> int:
+    resp = client.request("gpu")
+    if args.json:
+        print(json.dumps(resp, indent=2))
+    else:
+        print(resp)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    socket_path = config.default_socket()
+    client = Client(socket_path)
+    try:
+        if args.command == "submit":
+            return cmd_submit(client, args)
+        if args.command == "run":
+            return cmd_run(client, socket_path, args)
+        if args.command == "status":
+            return cmd_status(client, args)
+        if args.command == "list":
+            return cmd_list(client, args)
+        if args.command == "logs":
+            return cmd_logs(client, socket_path, args)
+        if args.command == "cancel":
+            return cmd_cancel(client, args)
+        if args.command == "wait":
+            return cmd_wait(client, args)
+        if args.command == "version":
+            return cmd_version(client, args)
+        if args.command == "gpu":
+            return cmd_gpu(client, args)
+        return 1
+    except RPCError as exc:
+        print(f"gpu-wait: {exc}", file=sys.stderr)
+        return 1
+    except (ConnectionRefusedError, FileNotFoundError):
+        print(f"gpu-wait: daemon not reachable at {socket_path}; "
+              f"start it with: systemctl --user start gpu-waitd", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
