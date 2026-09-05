@@ -684,8 +684,12 @@ class Daemon:
         return total - (self._baseline_bytes or 0) - config.RECLAIM_SLACK_BYTES
 
     def _fits_alongside(self, job: Job, active: list[Job]) -> bool:
-        """A shared job joins running shared jobs when declared VRAM fits the budget."""
-        if not job.spec.shared or not all(a.spec.shared and a.state == RUNNING for a in active):
+        """Any job joins running *shared* jobs when declared VRAM fits the budget.
+
+        `shared` means "others may run alongside me"; a non-shared job can still
+        join residents, but nothing joins it while it runs.
+        """
+        if not all(a.spec.shared and a.state == RUNNING for a in active):
             return False
         budget = self._budget_bytes()
         if budget is None:
@@ -868,6 +872,7 @@ class Daemon:
         return {"ts": now, "telemetry": telemetry_block, "ring": gpu.get("ring", []),
                 "baseline_bytes": gpu.get("baseline_bytes"), "reclaim": gpu.get("reclaim"),
                 "thermal_hold": gpu.get("thermal_hold", False),
+                "budget_bytes": gpu.get("budget_bytes"), "declared_bytes": gpu.get("declared_bytes"),
                 "running": running, "queue": queue, "processes": processes}
 
     def _after_terminal(self, job_id: str, end_state: str):

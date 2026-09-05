@@ -55,20 +55,21 @@ def test_shared_jobs_corun_until_budget(tmp_path, monkeypatch):
     run(scenario())
 
 
-def test_exclusive_and_shared_never_mix(tmp_path, monkeypatch):
+def test_exclusive_joins_residents_but_is_never_joined(tmp_path, monkeypatch):
     async def scenario():
         d = _boot(tmp_path, monkeypatch)
         await d.start()
         client = AsyncClient(tmp_path / "gw.sock")
         while d._latest_sample is None:
             await asyncio.sleep(0.02)
-        shared = await _submit(client, 2.0)
+        resident = await _submit(client, 2.0)
         excl = await _submit(client, 2.0, shared=False)
-        assert await _settle(client, [shared, excl], [RUNNING, WAITING])
-        await client.request("cancel", job_id=shared)
-        await wait_terminal(client, shared)
-        await wait_state(client, excl, RUNNING)
+        # an exclusive job may join residents; nothing may join it afterwards
+        assert await _settle(client, [resident, excl], [RUNNING, RUNNING])
         late_shared = await _submit(client, 2.0)
-        assert await _settle(client, [excl, late_shared], [RUNNING, WAITING])
+        assert await _settle(client, [resident, excl, late_shared], [RUNNING, RUNNING, WAITING])
+        await client.request("cancel", job_id=excl)
+        await wait_terminal(client, excl)
+        await wait_state(client, late_shared, RUNNING)
         await d.stop()
     run(scenario())

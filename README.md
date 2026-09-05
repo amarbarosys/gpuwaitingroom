@@ -74,7 +74,7 @@ uv run pytest -q
 One rule covers all three. A job submitted with `--shared` may run alongside other
 shared jobs when the declared VRAM of everything running plus its own fits under
 `vram_total - baseline - 512 MiB`. Declared VRAM comes from `--vram`, else from
-fingerprint history, else 8 GB. A job without `--shared` keeps the card to itself.
+fingerprint history, else 8 GB. A job without `--shared` may still join running shared jobs (residents), but nothing joins it while it runs.
 
 - **Resident service** (always on): `gpu-wait run --shared --vram 2 -- llama-server ...`
 - **Lease** (warm ComfyUI): the process lifetime is the lease.
