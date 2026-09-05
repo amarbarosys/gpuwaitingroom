@@ -1,0 +1,651 @@
+"""Daemon: asyncio Unix-socket server plus a 500 ms supervision tick.
+
+Owns admission and lifecycle. SIGTERM stops admission and exits, leaving the
+running job alive for re-attachment on restart (see _recover).
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+from gpuwaitingroom import __version__, config, runner
+from gpuwaitingroom.db import DB, acquire_daemon_lock, new_job_id
+from gpuwaitingroom.models import (CANCELLED, FAILED, RECLAIMING, RUNNING,
+                                   STARTING, SUCCEEDED, TERMINAL, WAITING, Job,
+                                   JobSpec)
+from gpuwaitingroom.protocol import encode
+from gpuwaitingroom.scheduler import effective_priority, pick_next, transition
+
+log = logging.getLogger("gpuwaitd")
+
+
+class DaemonError(Exception):
+    pass
+
+
+class Daemon:
+    def __init__(self, *, db_path=None, socket_path=None, runs_dir=None,
+                 tick_s: float = config.TICK_S, strict_reclaim: bool = False,
+                 reclaim_timeout_s: float = config.RECLAIM_TIMEOUT_S,
+                 thermal_max_c: float | None = None, on_idle: str | None = None):
+        self.db_path = Path(db_path or config.default_db())
+        self.socket_path = Path(socket_path or config.default_socket())
+        self.runs_dir = Path(runs_dir or config.default_runs_dir())
+        self.tick_s = tick_s
+        self.strict_reclaim = strict_reclaim
+        self.reclaim_timeout_s = reclaim_timeout_s
+        self.thermal_max_c = thermal_max_c
+        self.on_idle_cmd = on_idle
+        self.db: DB | None = None
+        self._lock_fd: int | None = None
+        self._server = None
+        self._tick_task: asyncio.Task | None = None
+        self._stopping = asyncio.Event()
+        self._stopped = asyncio.Event()
+        # job_id -> Popen for supervised jobs; absent => re-attached job
+        self._procs: dict[str, object] = {}
+        # job_id -> asyncio.Event set when the job reaches a terminal state
+        self._terminal: dict[str, asyncio.Event] = {}
+        # job_id -> monotonic start of the reclaim wait
+        self._reclaim_since: dict[str, float] = {}
+        self._reclaim_warned: set[str] = set()
+        # jobs whose exit status can never be known (daemon restarted)
+        self._reattached: set[str] = set()
+        # preempted job ids awaiting SIGCONT when the preemptor ends (phase 10a)
+        self._preempted: list[str] = []
+        # waiting jobs notified as dependency-blocked (phase 10d)
+        self._dep_notified: set[str] = set()
+
+    # ------------------------------------------------------------------ ops
+
+    async def handle_line(self, writer, line: bytes) -> bool:
+        """Dispatch one request; returns False to close the connection."""
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError:
+            writer.write(encode({"ok": False, "error": "invalid JSON"}))
+            return True
+        op = req.get("op")
+        try:
+            if op == "submit":
+                await self._respond(writer, self.op_submit(req))
+            elif op == "status":
+                await self._respond(writer, self.op_status(req))
+            elif op == "list":
+                await self._respond(writer, self.op_list(req))
+            elif op == "cancel":
+                await self._respond(writer, await self.op_cancel(req))
+            elif op == "wait":
+                await self._respond(writer, await self.op_wait(req))
+            elif op == "logs":
+                return await self.op_logs(writer, req)
+            elif op == "version":
+                await self._respond(writer, {"ok": True, "version": __version__})
+            else:
+                await self._respond(writer, {"ok": False, "error": f"unknown op: {op}"})
+        except KeyError:
+            await self._respond(writer, {"ok": False, "error": "unknown job_id"})
+        except Exception as exc:  # never kill the server on a bad request
+            log.exception("op %s failed", op)
+            try:
+                await self._respond(writer, {"ok": False,
+                                             "error": f"{type(exc).__name__}: {exc}"})
+            except Exception:
+                pass
+        return True
+
+    async def _respond(self, writer, resp: dict):
+        writer.write(encode(resp))
+        await writer.drain()
+
+    def op_submit(self, req: dict) -> dict:
+        try:
+            spec = JobSpec.from_dict(req["spec"])
+        except (KeyError, TypeError):
+            return {"ok": False, "error": "spec object required"}
+        err = spec.validate()
+        if err:
+            return {"ok": False, "error": err}
+        if spec.after and self.db.get_job(spec.after) is None:
+            return {"ok": False, "error": f"after job {spec.after} does not exist"}
+        job = Job(id=new_job_id(), kind=spec.kind, state=WAITING,
+                  priority=spec.priority, submitted_at=time.time(), spec=spec)
+        self.db.insert_job(job)
+        self.db.add_event(job.id, WAITING, f"submitted by {spec.client}")
+        self._ensure_terminal(job.id)
+        return {"ok": True, "job_id": job.id, "state": WAITING}
+
+    def _payload(self, job: Job, now: float | None = None) -> dict:
+        now = time.time() if now is None else now
+        eff = effective_priority(job, now) + self._boosts(now).get(job.id, 0)
+        return {
+            "id": job.id,
+            "kind": job.kind,
+            "state": job.state,
+            "priority": job.priority,
+            "effective_priority": eff,
+            "submitted_at": job.submitted_at,
+            "started_at": job.started_at,
+            "ended_at": job.ended_at,
+            "exit_code": job.exit_code,
+            "error": job.error,
+            "pid": job.pid,
+            "pgid": job.pgid,
+            "run_dir": job.run_dir,
+            "estimated_vram_gb": job.spec.estimated_vram_gb,
+            "timeout_s": job.spec.timeout_s,
+            "deadline": job.spec.deadline,
+            "preemptible": job.spec.preemptible,
+            "after": job.spec.after,
+            "client": job.spec.client,
+            "lease_holder": job.spec.lease_holder,
+            "cmd": " ".join(job.spec.cmd) if job.kind == "job" else None,
+            "peak_vram_gb": job.peak_vram_gb,
+            "wall_s": job.wall_s,
+        }
+
+    def op_status(self, req: dict) -> dict:
+        job = self.db.get_job(req["job_id"])
+        if job is None:
+            raise KeyError(req["job_id"])
+        events = [{"id": e.id, "ts": e.ts, "state": e.state, "msg": e.msg}
+                  for e in self.db.events(job.id, limit=5)]
+        return {"ok": True, "job": self._payload(job), "events": events}
+
+    def op_list(self, req: dict) -> dict:
+        state = req.get("state")
+        all_jobs = self.db.list_jobs()
+        jobs = [j for j in all_jobs if state is None or j.state == state]
+        now = time.time()
+        waiting = self.db.list_jobs(state=WAITING)
+        order = {j.id: i for i, j in enumerate(_pick_order(waiting, now))}
+        rows = []
+        for j in jobs:
+            p = self._payload(j, now)
+            p["queue_position"] = order.get(j.id)
+            rows.append(p)
+        return {"ok": True, "jobs": rows,
+                "queue_depth": len([j for j in all_jobs if j.state == WAITING])}
+
+    async def op_cancel(self, req: dict) -> dict:
+        job = self.db.get_job(req["job_id"])
+        if job is None:
+            raise KeyError(req["job_id"])
+        if job.state == WAITING:
+            transition(self.db, job.id, CANCELLED, msg="cancelled by user")
+            return {"ok": True, "job_id": job.id, "state": CANCELLED}
+        if job.state in (STARTING, RUNNING, RECLAIMING):
+            if job.state == RECLAIMING:
+                if job.end_state is None:
+                    self.db.update_job(job.id, end_state=CANCELLED)
+                    self.db.add_event(job.id, CANCELLED, "cancel during reclaim")
+                return {"ok": True, "job_id": job.id, "state": "cancelling"}
+            # mark the outcome first: the supervisor honours end_state on exit
+            self.db.update_job(job.id, end_state=CANCELLED)
+            self.db.add_event(job.id, CANCELLED, "cancel requested by user")
+            await self._kill(job)
+            return {"ok": True, "job_id": job.id, "state": "cancelling"}
+        return {"ok": True, "job_id": job.id, "state": job.state,
+                "already_terminal": True}
+
+    async def op_wait(self, req: dict) -> dict:
+        job_id = req["job_id"]
+        timeout = req.get("timeout")
+        ev = self._ensure_terminal(job_id)
+        job = self.db.get_job(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        if job.state not in TERMINAL:
+            try:
+                await asyncio.wait_for(ev.wait(), timeout)
+            except asyncio.TimeoutError:
+                return {"ok": False, "error": "wait timed out", "job_id": job_id}
+        job = self.db.get_job(job_id)
+        result = self._payload(job)
+        result["result_json"] = str(self._result_path(job_id))
+        result["ok"] = True
+        return result
+
+    async def op_logs(self, writer, req: dict) -> bool:
+        job_id = req["job_id"]
+        job = self.db.get_job(job_id)
+        if job is None or not job.run_dir:
+            await self._respond(writer, {"ok": False, "error": "no log output yet"})
+            return True
+        follow = bool(req.get("follow"))
+        tail = int(req.get("tail") or 100)
+        base = Path(job.run_dir)
+        try:
+            if not follow:
+                for name in ("stdout.log", "stderr.log"):
+                    for chunk in _tail_chunks(base / name, tail):
+                        writer.write(encode({"ok": True, "text": chunk}))
+                writer.write(encode({"ok": True, "done": True}))
+                await writer.drain()
+                return True
+            offsets = {name: _size(base / name) for name in ("stdout.log", "stderr.log")}
+            while True:
+                for name in ("stdout.log", "stderr.log"):
+                    path = base / name
+                    size = _size(path)
+                    if size > offsets[name]:
+                        with open(path, "rb") as f:
+                            f.seek(offsets[name])
+                            data = f.read()
+                        offsets[name] = size
+                        if data:
+                            writer.write(encode({"ok": True,
+                                                 "text": data.decode(errors="replace")}))
+                fresh = self.db.get_job(job_id)
+                done = fresh is not None and fresh.state in TERMINAL
+                all_eof = all(_size(base / n) <= offsets[n]
+                              for n in ("stdout.log", "stderr.log"))
+                if done and all_eof:
+                    writer.write(encode({"ok": True, "done": True}))
+                    await writer.drain()
+                    return True
+                await asyncio.sleep(self.tick_s * 2)
+        except (ConnectionResetError, BrokenPipeError):
+            return False
+
+    # ------------------------------------------------------------- lifecycle
+
+    async def start(self):
+        self.db = DB(self.db_path)
+        self._lock_fd = acquire_daemon_lock(self.db_path)
+        if self._lock_fd < 0:
+            raise DaemonError(f"another daemon holds {self.db_path}")
+        self.runs_dir.mkdir(parents=True, exist_ok=True)
+        self.socket_path.parent.mkdir(parents=True, exist_ok=True)
+        self._recover()
+        if self.socket_path.exists():
+            self.socket_path.unlink()  # we hold the lock: any socket is stale
+        self._server = await asyncio.start_unix_server(
+            self._accept, path=str(self.socket_path))
+        os.chmod(self.socket_path, 0o600)
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                loop.add_signal_handler(sig, self.request_stop)
+            except (NotImplementedError, RuntimeError):
+                pass
+        self._tick_task = asyncio.create_task(self._tick_loop())
+        log.info("gpu-waitd %s on %s (db %s)", __version__, self.socket_path,
+                 self.db_path)
+
+    async def run_forever(self):
+        await self.start()
+        await self._stopped.wait()
+
+    def request_stop(self):
+        if not self._stopping.is_set():
+            log.info("stopping admission; running jobs left for recovery")
+            self._stopping.set()
+
+    async def stop(self):
+        """Graceful stop: running jobs stay alive for re-attachment."""
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
+            self._server = None
+        if self._tick_task is not None:
+            self._tick_task.cancel()
+            try:
+                await self._tick_task
+            except asyncio.CancelledError:
+                pass
+            self._tick_task = None
+        try:
+            self.socket_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)
+            self._lock_fd = None
+        self._stopped.set()
+
+    async def _accept(self, reader, writer):
+        try:
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                keep = await self.handle_line(writer, line)
+                if not keep:
+                    break
+        except (ConnectionResetError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def _tick_loop(self):
+        while not self._stopping.is_set():
+            try:
+                await asyncio.sleep(self.tick_s)
+                self._tick()
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                log.exception("tick failed")
+
+    def _tick(self):
+        now = time.time()
+        for job in self.db.active_jobs():
+            if job.state == RUNNING and job.kind == "job":
+                self._supervise(job, now)
+            elif job.state == RUNNING and job.kind == "lease":
+                self._supervise_lease(job, now)
+            elif job.state == RECLAIMING:
+                self._step_reclaim(job)
+        self._resume_preempted(now)
+        self._admit(now)
+        self._after_tick(now)
+
+    # ---- supervision
+
+    def _supervise(self, job: Job, now: float):
+        proc = self._procs.get(job.id)
+        if proc is not None:
+            exit_code = proc.poll()
+            if exit_code is not None:
+                self._on_exit(job, exit_code)
+                return
+        elif job.id in self._reattached:
+            if not runner.pid_alive(job.pid or -1):
+                # exited while the daemon was away; status unknowable
+                self._on_exit(job, None)
+                return
+        else:
+            return  # no proc, not re-attached: nothing to supervise
+        self._check_timeout(job, now)
+
+    def _supervise_lease(self, job: Job, now: float):
+        """Slot accounting for leases; heartbeat enforcement arrives Phase 3."""
+        self._check_timeout(job, now)
+
+    def _check_timeout(self, job: Job, now: float):
+        if job.end_state is None and job.spec.timeout_s and job.started_at:
+            if now >= job.started_at + job.spec.timeout_s:
+                self.db.update_job(job.id, end_state=FAILED, error="timeout")
+                self.db.add_event(job.id, FAILED,
+                                  f"timeout after {job.spec.timeout_s}s; killing tree")
+                asyncio.create_task(self._kill(job))
+
+    def _on_exit(self, job: Job, exit_code: int | None):
+        if job.end_state is None:
+            if exit_code == 0:
+                self.db.update_job(job.id, end_state=SUCCEEDED, exit_code=0)
+            elif exit_code is not None:
+                self.db.update_job(job.id, end_state=FAILED, exit_code=exit_code,
+                                   error=f"exit code {exit_code}")
+            else:
+                # Re-attached job vanished while we were away: status unknowable.
+                # Favour success (the job ran its course); the event notes it.
+                self.db.update_job(job.id, end_state=SUCCEEDED)
+        msg = f"process exited (code {exit_code})" if exit_code is not None \
+            else "process gone; re-attached supervision ended"
+        self._to_reclaim(job, msg)
+
+    def _to_reclaim(self, job: Job, msg: str):
+        if job.state != RUNNING:
+            return
+        self._procs.pop(job.id, None)
+        self._reattached.discard(job.id)
+        self._reclaim_since[job.id] = time.monotonic()
+        transition(self.db, job.id, RECLAIMING, msg=msg)
+
+    def _step_reclaim(self, job: Job):
+        if job.end_state is None:
+            self._force_terminal(job, FAILED, "daemon restart during reclaim")
+            return
+        elapsed = time.monotonic() - self._reclaim_since.get(job.id, time.monotonic())
+        if self._reclaim_ready(job):
+            self._finalize(job)
+        elif elapsed > self.reclaim_timeout_s:
+            if self.strict_reclaim:
+                if job.id not in self._reclaim_warned:
+                    self._reclaim_warned.add(job.id)
+                    self.db.add_event(job.id, RECLAIMING,
+                                      "reclaim hold active (--strict-reclaim)")
+                return
+            if job.id not in self._reclaim_warned:
+                self._reclaim_warned.add(job.id)
+                self.db.add_event(job.id, RECLAIMING,
+                                  "reclaim timeout; proceeding")
+            self._finalize(job)
+
+    def _reclaim_ready(self, job: Job) -> bool:
+        """VRAM hygiene holds. Phase 2 replaces this with sysfs + kfd checks."""
+        return True
+
+    def _finalize(self, job: Job):
+        end = job.end_state or FAILED
+        now = time.time()
+        wall = (now - job.started_at) if job.started_at else None
+        self.db.update_job(job.id, state=end, ended_at=now, wall_s=wall)
+        self._reclaim_since.pop(job.id, None)
+        self._reclaim_warned.discard(job.id)
+        self.db.add_event(job.id, end,
+                          f"finalized; wall {wall:.1f}s" if wall else "finalized")
+        self._write_result(job.id, end)
+        self._terminal_event(job.id).set()
+        log.info("job %s %s", job.id, end)
+        self._after_terminal(job.id, end)
+
+    # ---- admission
+
+    def _admit(self, now: float):
+        if self.db.active_jobs():
+            return
+        waiting = self.db.list_jobs(state=WAITING)
+        waiting = [j for j in waiting if not self._dep_blocked(j)]
+        job = pick_next(waiting, now, self._boosts(now))
+        if job is None:
+            self._after_idle(now)
+            return
+        self._start_job(job)
+
+    def _start_job(self, job: Job):
+        now = time.time()
+        run_dir = self.runs_dir / job.id
+        try:
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "spec.json").write_text(json.dumps(job.spec.to_dict(), indent=2))
+        except OSError as exc:
+            self._force_terminal(job, FAILED, f"cannot create run dir: {exc}")
+            return
+        self.db.update_job(job.id, run_dir=str(run_dir))
+        transition(self.db, job.id, STARTING, msg="admitted")
+        if job.kind == "lease":
+            self.db.update_job(job.id, started_at=now)
+            transition(self.db, job.id, RUNNING, msg="lease granted")
+            return
+        try:
+            proc = runner.launch(job.spec, job.id, run_dir)
+        except Exception as exc:
+            transition(self.db, job.id, FAILED, error=f"spawn failed: {exc}",
+                       msg=f"spawn failed: {exc}")
+            self._terminal_event(job.id).set()
+            self._after_terminal(job.id, FAILED)
+            return
+        self._procs[job.id] = proc
+        self.db.update_job(job.id, pid=proc.pid, pgid=proc.pid, started_at=now)
+        transition(self.db, job.id, RUNNING, msg=f"spawned pid {proc.pid}")
+
+    # ---- seams filled by later phases
+
+    def _boosts(self, now: float) -> dict[str, int]:
+        return {}
+
+    def _dep_blocked(self, job: Job) -> bool:
+        return False
+
+    def _after_idle(self, now: float):
+        pass
+
+    def _after_tick(self, now: float):
+        pass
+
+    def _after_terminal(self, job_id: str, end_state: str):
+        pass
+
+    def _resume_preempted(self, now: float):
+        pass
+
+    # ---- recovery
+
+    def _recover(self):
+        log.info("recovering jobs in flight")
+        for job in self.db.active_jobs():
+            if job.state == STARTING:
+                self._force_terminal(job, FAILED, "daemon restart during start")
+            elif job.state == RUNNING:
+                if job.kind == "lease":
+                    self.db.add_event(job.id, RUNNING,
+                                      "daemon restarted; lease retained")
+                    continue
+                if job.pid and runner.pid_alive(job.pid):
+                    self._reattached.add(job.id)
+                    self.db.add_event(job.id, RUNNING,
+                                      f"daemon restarted; re-attached to pid {job.pid}")
+                else:
+                    self._force_terminal(job, FAILED, "daemon restart")
+            elif job.state == RECLAIMING:
+                if job.end_state is None:
+                    self._force_terminal(job, FAILED, "daemon restart during reclaim")
+                else:
+                    self._reclaim_since[job.id] = time.monotonic()
+
+    def _force_terminal(self, job: Job, end: str, msg: str):
+        self.db.update_job(job.id, state=end, ended_at=time.time(), error=msg)
+        self.db.add_event(job.id, end, msg)
+        self._terminal_event(job.id).set()
+
+    # ---- helpers
+
+    async def _kill(self, job: Job):
+        """Kill the process tree and reap. The supervisor transitions state."""
+        if job.pgid:
+            await asyncio.to_thread(runner.stop_group, job.pgid)
+        proc = self._procs.get(job.id)
+        if proc is not None:
+            await asyncio.to_thread(proc.wait)
+
+    def _result_path(self, job_id: str) -> Path:
+        job = self.db.get_job(job_id)
+        base = Path(job.run_dir) if job and job.run_dir else self.runs_dir / job_id
+        return base / "result.json"
+
+    def _write_result(self, job_id: str, end: str):
+        job = self.db.get_job(job_id)
+        result = {
+            "job_id": job.id,
+            "kind": job.kind,
+            "state": end,
+            "exit_code": job.exit_code,
+            "error": job.error,
+            "submitted_at": job.submitted_at,
+            "started_at": job.started_at,
+            "ended_at": job.ended_at,
+            "wall_s": job.wall_s,
+            "peak_vram_gb": job.peak_vram_gb,
+            "pid": job.pid,
+            "pgid": job.pgid,
+            "run_dir": job.run_dir,
+            "cmd": job.spec.cmd if job.kind == "job" else None,
+        }
+        base = Path(job.run_dir) if job.run_dir else self.runs_dir / job.id
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            (base / "result.json").write_text(json.dumps(result, indent=2))
+        except OSError:
+            log.exception("cannot write result.json for %s", job.id)
+
+    def _ensure_terminal(self, job_id: str) -> asyncio.Event:
+        if job_id not in self._terminal:
+            self._terminal[job_id] = asyncio.Event()
+        return self._terminal[job_id]
+
+    def _terminal_event(self, job_id: str) -> asyncio.Event:
+        return self._ensure_terminal(job_id)
+
+
+def _size(path: Path) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def _tail_chunks(path: Path, n: int) -> list[str]:
+    if not path.exists():
+        return []
+    text = path.read_text(errors="replace")
+    if not text:
+        return []
+    return ["".join(text.splitlines(keepends=True)[-n:])]
+
+
+def _pick_order(jobs: list[Job], now: float) -> list[Job]:
+    """Preference order used for queue positions (pick_next applied repeatedly)."""
+    remaining = list(jobs)
+    ordered: list[Job] = []
+    while remaining:
+        chosen = pick_next(remaining, now)
+        if chosen is None:
+            ordered.extend(remaining)
+            break
+        ordered.append(chosen)
+        remaining = [j for j in remaining if j is not chosen]
+    return ordered
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="gpu-waitd", description=__doc__)
+    p.add_argument("--db", help="sqlite path (default: ~/.local/state/gpuwaitingroom/jobs.db)")
+    p.add_argument("--socket", help="unix socket path")
+    p.add_argument("--runs", help="run dir root")
+    p.add_argument("--tick", type=float, default=config.TICK_S)
+    p.add_argument("--strict-reclaim", action="store_true",
+                   help="hold the queue when reclaim times out instead of proceeding")
+    p.add_argument("--reclaim-timeout", type=float, default=config.RECLAIM_TIMEOUT_S)
+    p.add_argument("--thermal-max-c", type=float, default=None,
+                   help="no admission above this edge temperature")
+    p.add_argument("--on-idle", default=None,
+                   help="run CMD once when the queue empties and once when it refills")
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    args = build_parser().parse_args(argv)
+    daemon = Daemon(db_path=args.db, socket_path=args.socket, runs_dir=args.runs,
+                    tick_s=args.tick, strict_reclaim=args.strict_reclaim,
+                    reclaim_timeout_s=args.reclaim_timeout,
+                    thermal_max_c=args.thermal_max_c, on_idle=args.on_idle)
+    try:
+        asyncio.run(daemon.run_forever())
+    except DaemonError as exc:
+        print(f"gpu-waitd: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
