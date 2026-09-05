@@ -88,6 +88,8 @@ class Daemon:
         self._reclaim_info: dict[str, dict] = {}
         # waiting jobs already notified about a thermal hold (one event, not spam)
         self._thermal_notified: set[str] = set()
+        # waiting jobs already notified about a deadline escalation (one event)
+        self._deadline_notified: set[str] = set()
         self.state_path: Path | None = state_path
         self._last_state_write = 0.0
 
@@ -654,7 +656,24 @@ class Daemon:
     # ---- seams filled by later phases
 
     def _boosts(self, now: float) -> dict[str, int]:
-        return {}
+        boosts: dict[str, int] = {}
+        for job in self.db.list_jobs(state=WAITING):
+            deadline = job.spec.deadline
+            if deadline is None:
+                continue
+            fp = telemetry.fingerprint_of(job.spec.cmd) if job.spec.cmd else ""
+            wall = (telemetry.predict_wall(self.db, fp) if fp else None) or 0.0
+            if deadline - now <= wall:
+                boosts[job.id] = 10_000
+                if job.id not in self._deadline_notified:
+                    self._deadline_notified.add(job.id)
+                    self.db.add_event(
+                        job.id, WAITING,
+                        f"deadline escalation: {deadline - now:.0f}s left, "
+                        f"predicted wall {wall:.0f}s")
+            else:
+                self._deadline_notified.discard(job.id)
+        return boosts
 
     def _dep_blocked(self, job: Job) -> bool:
         parent_id = job.spec.after

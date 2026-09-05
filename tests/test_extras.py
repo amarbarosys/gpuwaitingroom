@@ -6,7 +6,8 @@ import asyncio
 import time
 
 from gpuwaitingroom.daemon import Daemon
-from gpuwaitingroom.models import FAILED, RUNNING, SUCCEEDED, WAITING
+from gpuwaitingroom.db import new_job_id
+from gpuwaitingroom.models import FAILED, RUNNING, SUCCEEDED, WAITING, Job, JobSpec
 from gpuwaitingroom.protocol import AsyncClient
 
 
@@ -76,5 +77,41 @@ class TestDependencies:
             ended = await wait_terminal(client, child["job_id"])
             assert ended["state"] == FAILED
             assert ended["error"] == "dependency failed"
+            await d.stop()
+        run(scenario())
+
+
+class TestDeadlineBoost:
+    def test_past_deadline_escalates_over_higher_base_priority(self, tmp_path):
+        async def scenario():
+            d = boot(tmp_path)
+            await d.start()
+            client = AsyncClient(tmp_path / "gw.sock")
+            blocker = await client.request("submit", spec={
+                "cmd": ["sleep", "0.3"], "client": "test"})
+            await wait_state(client, blocker["job_id"], RUNNING)
+
+            urgent = Job(id=new_job_id(), kind="job", state=WAITING, priority=0,
+                        submitted_at=time.time(),
+                        spec=JobSpec(cmd=["true"], priority=0,
+                                     deadline=time.time() - 10))
+            d.db.insert_job(urgent)
+            await client.request("submit", spec={
+                "cmd": ["true"], "priority": 50, "client": "test"})
+
+            status = {}
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                status = (await client.request("status", job_id=urgent.id))["job"]
+                if status["effective_priority"] >= 10_000:
+                    break
+                await asyncio.sleep(0.02)
+            assert status["effective_priority"] >= 10_000
+            events = (await client.request("status", job_id=urgent.id))["events"]
+            assert len([e for e in events if "deadline escalation" in e["msg"]]) == 1
+
+            ended = await wait_terminal(client, urgent.id)
+            assert ended["state"] == SUCCEEDED
+            await wait_terminal(client, blocker["job_id"])
             await d.stop()
         run(scenario())
