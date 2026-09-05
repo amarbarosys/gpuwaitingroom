@@ -1,0 +1,20 @@
+{
+    "KPlugin": {
+        "Id": "org.amarbaro.gpuwaitingroom",
+        "Name": "GPU Waiting Room",
+        "Description": "Live AI GPU activity: VRAM usage, processes, and job queue",
+        "Version": "0.1.0",
+        "Category": "System Information",
+        "License": "MIT",
+        "Authors": [
+            {
+                "Name": "Mario"
+            }
+        ]
+    },
+    "X-Plasma-API": "declarativeappletscript",
+    "X-Plasma-MainScript": "ui/main.qml",
+    "ServiceTypes": [
+        "Plasma/Applet"
+    ]
+}
