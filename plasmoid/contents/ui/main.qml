@@ -12,7 +12,7 @@ PlasmoidItem {
     // Locked path from the daemon contract; $XDG_RUNTIME_DIR is /run/user/1000
     // on this machine (single-user), so it is hardcoded rather than resolved
     // at runtime (QML/JS has no portable env-var access without extra imports).
-    readonly property url stateUrl: "file:///run/user/1000/gpu-waiting-room/state.json"
+    readonly property string statePath: "/run/user/1000/gpu-waiting-room/state.json"
 
     readonly property var stateData: reader.available ? reader.state : null
     readonly property var telemetry: stateData ? stateData.telemetry : null
@@ -41,7 +41,7 @@ PlasmoidItem {
 
     StateReader {
         id: reader
-        source: root.stateUrl
+        path: root.statePath
         intervalMs: 2000
     }
 

@@ -826,14 +826,9 @@ class Daemon:
             queue.append({"id": j.id, "cmd": " ".join(j.spec.cmd or []),
                           "effective_priority": effective_priority(j, now),
                           "predicted_wall_s": telemetry.predict_wall(self.db, fp) if fp else None})
-        groups: dict[str, list] = {}
-        for pr in sorted(procs.scan(), key=lambda x: -x.vram_kib):
-            groups.setdefault(pr.klass, []).append(
-                {"pid": pr.pid, "name": pr.comm, "vram_kib": pr.vram_kib,
-                 "job_id": pr.job_id, "managed": pr.managed})
-        processes = [{"klass": k, "items": v,
-                      "vram_kib": sum(i["vram_kib"] for i in v)} for k, v in groups.items()]
-        processes.sort(key=lambda g: -g["vram_kib"])
+        processes = [{"pid": pr.pid, "name": pr.comm, "vram_kib": pr.vram_kib,
+                      "klass": pr.klass, "job_id": pr.job_id, "managed": pr.managed}
+                     for pr in sorted(procs.scan(), key=lambda x: -x.vram_kib)]
         return {"ts": now, "telemetry": telemetry_block, "ring": gpu.get("ring", []),
                 "baseline_bytes": gpu.get("baseline_bytes"), "reclaim": gpu.get("reclaim"),
                 "thermal_hold": gpu.get("thermal_hold", False),
