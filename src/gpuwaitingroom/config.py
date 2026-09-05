@@ -57,3 +57,10 @@ def default_runs_dir() -> Path:
 def state_file() -> Path:
     """Phase 6 widget feed: $XDG_RUNTIME_DIR/gpu-waiting-room/state.json"""
     return xdg_runtime_dir() / "gpu-waiting-room" / "state.json"
+
+
+STATE_WRITE_S = 2.0
+
+
+def default_state_json() -> Path:
+    return xdg_runtime_dir() / "gpu-waiting-room" / "state.json"

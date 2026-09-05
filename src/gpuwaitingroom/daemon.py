@@ -17,7 +17,7 @@ import time
 from collections import deque
 from pathlib import Path
 
-from gpuwaitingroom import __version__, config, runner, telemetry
+from gpuwaitingroom import __version__, config, procs, runner, telemetry
 from gpuwaitingroom.db import DB, acquire_daemon_lock, new_job_id
 from gpuwaitingroom.models import (CANCELLED, FAILED, RECLAIMING, RUNNING,
                                    STARTING, SUCCEEDED, TERMINAL, WAITING, Job,
@@ -37,6 +37,7 @@ class Daemon:
                  tick_s: float = config.TICK_S, strict_reclaim: bool = False,
                  reclaim_timeout_s: float = config.RECLAIM_TIMEOUT_S,
                  thermal_max_c: float | None = None, on_idle: str | None = None,
+                 state_path: Path | None = None,
                  card_dir: str | None = None,
                  sample_interval_s: float = config.SAMPLE_INTERVAL_S):
         self.db_path = Path(db_path or config.default_db())
@@ -87,6 +88,8 @@ class Daemon:
         self._reclaim_info: dict[str, dict] = {}
         # waiting jobs already notified about a thermal hold (one event, not spam)
         self._thermal_notified: set[str] = set()
+        self.state_path: Path | None = state_path
+        self._last_state_write = 0.0
 
     # ------------------------------------------------------------------ ops
 
@@ -660,7 +663,61 @@ class Daemon:
         pass
 
     def _after_tick(self, now: float):
-        pass
+        self._maybe_write_state(now)
+
+    # ---- state.json for the plasmoid (Phase 6)
+
+    def _maybe_write_state(self, now: float):
+        if self.state_path is None:
+            return
+        if now - self._last_state_write < config.STATE_WRITE_S:
+            return
+        self._last_state_write = now
+        try:
+            payload = self._state_payload(now)
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload))
+            os.replace(tmp, self.state_path)
+        except Exception:
+            log.exception("state.json write failed")
+
+    def _state_payload(self, now: float) -> dict:
+        gpu = self.op_gpu({})
+        telemetry_block = {k: gpu.get(k) for k in
+                           ("vram_used", "vram_total", "busy_percent", "temp_c", "power_w")}
+        running = None
+        queue = []
+        for j in self.db.active_jobs():
+            if j.state != RUNNING:
+                continue
+            fp = telemetry.fingerprint_of(j.spec.cmd) if j.spec.cmd else ""
+            wall = telemetry.predict_wall(self.db, fp) if fp else None
+            elapsed = now - j.started_at if j.started_at else None
+            running = {"id": j.id, "cmd": " ".join(j.spec.cmd or []), "kind": j.kind,
+                       "elapsed_s": elapsed,
+                       "predicted_remaining_s": (max(0.0, wall - elapsed)
+                                                 if wall is not None and elapsed is not None
+                                                 else None)}
+            break
+        waiting = self.db.list_jobs(state=WAITING)
+        for j in _pick_order(waiting, now):
+            fp = telemetry.fingerprint_of(j.spec.cmd) if j.spec.cmd else ""
+            queue.append({"id": j.id, "cmd": " ".join(j.spec.cmd or []),
+                          "effective_priority": effective_priority(j, now),
+                          "predicted_wall_s": telemetry.predict_wall(self.db, fp) if fp else None})
+        groups: dict[str, list] = {}
+        for pr in sorted(procs.scan(), key=lambda x: -x.vram_kib):
+            groups.setdefault(pr.klass, []).append(
+                {"pid": pr.pid, "name": pr.comm, "vram_kib": pr.vram_kib,
+                 "job_id": pr.job_id, "managed": pr.managed})
+        processes = [{"klass": k, "items": v,
+                      "vram_kib": sum(i["vram_kib"] for i in v)} for k, v in groups.items()]
+        processes.sort(key=lambda g: -g["vram_kib"])
+        return {"ts": now, "telemetry": telemetry_block, "ring": gpu.get("ring", []),
+                "baseline_bytes": gpu.get("baseline_bytes"), "reclaim": gpu.get("reclaim"),
+                "thermal_hold": gpu.get("thermal_hold", False),
+                "running": running, "queue": queue, "processes": processes}
 
     def _after_terminal(self, job_id: str, end_state: str):
         pass
@@ -789,6 +846,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="no admission above this edge temperature")
     p.add_argument("--on-idle", default=None,
                    help="run CMD once when the queue empties and once when it refills")
+    p.add_argument("--state-json", default=None,
+                   help="path of the live state file for the plasmoid (default: $XDG_RUNTIME_DIR/gpu-waiting-room/state.json)")
     return p
 
 
@@ -799,7 +858,8 @@ def main(argv: list[str] | None = None) -> int:
     daemon = Daemon(db_path=args.db, socket_path=args.socket, runs_dir=args.runs,
                     tick_s=args.tick, strict_reclaim=args.strict_reclaim,
                     reclaim_timeout_s=args.reclaim_timeout,
-                    thermal_max_c=args.thermal_max_c, on_idle=args.on_idle)
+                    thermal_max_c=args.thermal_max_c, on_idle=args.on_idle,
+                    state_path=Path(args.state_json) if args.state_json else config.default_state_json())
     try:
         asyncio.run(daemon.run_forever())
     except DaemonError as exc:
