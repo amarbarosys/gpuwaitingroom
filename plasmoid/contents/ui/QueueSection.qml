@@ -1,6 +1,7 @@
 import QtQuick 2.15
 import QtQuick.Layouts 1.15
 import org.kde.plasma.core as PlasmaCore
+import org.kde.kirigami as Kirigami
 import org.kde.plasma.components 3.0 as PlasmaComponents3
 import "util.js" as Util
 
@@ -10,7 +11,7 @@ ColumnLayout {
     property var runningJob: null
     property var queueList: []
 
-    spacing: PlasmaCore.Units.smallSpacing
+    spacing: Kirigami.Units.smallSpacing
 
     PlasmaComponents3.Label {
         text: "Queue"

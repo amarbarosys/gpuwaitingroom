@@ -1,6 +1,7 @@
 import QtQuick 2.15
 import QtQuick.Layouts 1.15
 import org.kde.plasma.core as PlasmaCore
+import org.kde.kirigami as Kirigami
 import org.kde.plasma.components 3.0 as PlasmaComponents3
 import "util.js" as Util
 
@@ -19,7 +20,7 @@ ColumnLayout {
     readonly property real usedFraction: vramTotal > 0 ? Math.min(vramUsed / vramTotal, 1.0) : 0
     readonly property real baselineFraction: vramTotal > 0 ? Math.min(baselineBytes / vramTotal, 1.0) : 0
 
-    spacing: PlasmaCore.Units.smallSpacing
+    spacing: Kirigami.Units.smallSpacing
 
     PlasmaComponents3.Label {
         text: "GPU"
@@ -28,12 +29,12 @@ ColumnLayout {
 
     Item {
         Layout.fillWidth: true
-        Layout.preferredHeight: PlasmaCore.Units.gridUnit
+        Layout.preferredHeight: Kirigami.Units.gridUnit
 
         Rectangle {
             anchors.fill: parent
             color: "transparent"
-            border.color: PlasmaCore.Theme.textColor
+            border.color: Kirigami.Theme.textColor
             border.width: 1
             radius: 2
 
@@ -42,7 +43,7 @@ ColumnLayout {
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
                 width: parent.width * gpuSection.usedFraction
-                color: gpuSection.thermalHold ? PlasmaCore.Theme.negativeTextColor : PlasmaCore.Theme.highlightColor
+                color: gpuSection.thermalHold ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.highlightColor
                 radius: 2
             }
 
@@ -52,7 +53,7 @@ ColumnLayout {
                 anchors.top: parent.top
                 anchors.bottom: parent.bottom
                 width: 1
-                color: PlasmaCore.Theme.textColor
+                color: Kirigami.Theme.textColor
                 opacity: 0.6
             }
         }
@@ -74,17 +75,17 @@ ColumnLayout {
 
     RowLayout {
         visible: (gpuSection.reclaimInfo && gpuSection.reclaimInfo.active === true) || gpuSection.thermalHold
-        spacing: PlasmaCore.Units.smallSpacing
+        spacing: Kirigami.Units.smallSpacing
 
         PlasmaComponents3.Label {
             visible: gpuSection.reclaimInfo && gpuSection.reclaimInfo.active === true
             text: "reclaiming"
-            color: PlasmaCore.Theme.negativeTextColor
+            color: Kirigami.Theme.negativeTextColor
         }
         PlasmaComponents3.Label {
             visible: gpuSection.thermalHold
             text: "thermal hold"
-            color: PlasmaCore.Theme.negativeTextColor
+            color: Kirigami.Theme.negativeTextColor
         }
     }
 }

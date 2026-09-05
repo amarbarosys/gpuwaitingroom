@@ -2,6 +2,7 @@ import QtQuick 2.15
 import QtQuick.Layouts 1.15
 import org.kde.plasma.plasmoid
 import org.kde.plasma.core as PlasmaCore
+import org.kde.kirigami as Kirigami
 import org.kde.plasma.components 3.0 as PlasmaComponents3
 import "util.js" as Util
 
@@ -46,28 +47,31 @@ PlasmoidItem {
 
     compactRepresentation: PlasmaCore.ToolTipArea {
         id: compactRoot
-        Layout.minimumWidth: PlasmaCore.Units.gridUnit * 6
-        Layout.minimumHeight: PlasmaCore.Units.iconSizes.small
+        Layout.minimumWidth: Kirigami.Units.gridUnit * 6
+        Layout.minimumHeight: Kirigami.Units.iconSizes.small
         Layout.fillHeight: true
 
         mainText: "GPU Waiting Room"
         subText: root.tooltipSubText
 
-        onClicked: root.expanded = !root.expanded
+        MouseArea {
+            anchors.fill: parent
+            onClicked: root.expanded = !root.expanded
+        }
 
         RowLayout {
             anchors.fill: parent
             anchors.margins: 2
-            spacing: PlasmaCore.Units.smallSpacing
+            spacing: Kirigami.Units.smallSpacing
 
             Item {
-                Layout.preferredWidth: PlasmaCore.Units.gridUnit * 3
+                Layout.preferredWidth: Kirigami.Units.gridUnit * 3
                 Layout.fillHeight: true
 
                 Rectangle {
                     anchors.fill: parent
                     color: "transparent"
-                    border.color: PlasmaCore.Theme.textColor
+                    border.color: Kirigami.Theme.textColor
                     border.width: 1
                     radius: 2
 
@@ -76,7 +80,7 @@ PlasmoidItem {
                         anchors.top: parent.top
                         anchors.bottom: parent.bottom
                         width: parent.width * root.usedFraction
-                        color: root.thermalHold ? PlasmaCore.Theme.negativeTextColor : PlasmaCore.Theme.highlightColor
+                        color: root.thermalHold ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.highlightColor
                         radius: 2
                     }
 
@@ -86,7 +90,7 @@ PlasmoidItem {
                         anchors.top: parent.top
                         anchors.bottom: parent.bottom
                         width: 1
-                        color: PlasmaCore.Theme.textColor
+                        color: Kirigami.Theme.textColor
                         opacity: 0.6
                     }
                 }
@@ -103,25 +107,25 @@ PlasmoidItem {
             PlasmaComponents3.Label {
                 visible: root.queueDepth > 0
                 text: root.queueDepth
-                color: PlasmaCore.Theme.highlightColor
+                color: Kirigami.Theme.highlightColor
                 font.bold: true
             }
         }
     }
 
     fullRepresentation: Item {
-        Layout.minimumWidth: PlasmaCore.Units.gridUnit * 20
-        Layout.minimumHeight: PlasmaCore.Units.gridUnit * 18
-        Layout.preferredWidth: PlasmaCore.Units.gridUnit * 22
-        Layout.preferredHeight: PlasmaCore.Units.gridUnit * 26
+        Layout.minimumWidth: Kirigami.Units.gridUnit * 20
+        Layout.minimumHeight: Kirigami.Units.gridUnit * 18
+        Layout.preferredWidth: Kirigami.Units.gridUnit * 22
+        Layout.preferredHeight: Kirigami.Units.gridUnit * 26
 
         PlasmaComponents3.ScrollView {
             anchors.fill: parent
-            anchors.margins: PlasmaCore.Units.smallSpacing
+            anchors.margins: Kirigami.Units.smallSpacing
 
             ColumnLayout {
                 width: parent.width
-                spacing: PlasmaCore.Units.largeSpacing
+                spacing: Kirigami.Units.largeSpacing
 
                 GpuSection {
                     Layout.fillWidth: true
