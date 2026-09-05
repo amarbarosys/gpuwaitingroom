@@ -36,6 +36,13 @@ def proc_state(pid: int) -> str:
     return stat[close + 2:].split()[0]
 
 
+def alive(pid: int) -> bool:
+    try:
+        return proc_state(pid) != "Z"
+    except FileNotFoundError:
+        return False
+
+
 def boot(paths, **kw) -> Daemon:
     kw.setdefault("tick_s", 0.02)
     return Daemon(db_path=paths / "jobs.db", socket_path=paths / "gw.sock",
@@ -201,6 +208,40 @@ class TestPreempt:
 
             await client.request("cancel", job_id=long_job["job_id"])
             await wait_terminal(client, long_job["job_id"])
+            await d.stop()
+        run(scenario())
+
+    def test_cancel_while_stopped_kills_the_group(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(telemetry, "kfd_holder_pids", lambda *a, **kw: set())
+        device = make_fake_card(tmp_path, vram_total=25 * 1024**3)
+
+        async def scenario():
+            d = boot(tmp_path, card_dir=str(device), sample_interval_s=0.02)
+            await d.start()
+            client = AsyncClient(tmp_path / "gw.sock")
+            long_job = await client.request("submit", spec={
+                "cmd": ["sleep", "30"], "preemptible": True,
+                "estimated_vram_gb": 10.0, "client": "test"})
+            job = await wait_state(client, long_job["job_id"], RUNNING)
+            pid = job["pid"]
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and d._latest_sample is None:
+                await asyncio.sleep(0.02)
+            await client.request("submit", spec={
+                "cmd": ["sleep", "30"], "priority": 95, "estimated_vram_gb": 10.0,
+                "client": "test"})
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and proc_state(pid) != "T":
+                await asyncio.sleep(0.02)
+            assert proc_state(pid) == "T"
+
+            await client.request("cancel", job_id=long_job["job_id"])
+            await wait_terminal(client, long_job["job_id"])
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and alive(pid):
+                await asyncio.sleep(0.02)
+            assert not alive(pid)
+            assert long_job["job_id"] not in d._preempted
             await d.stop()
         run(scenario())
 

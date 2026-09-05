@@ -912,6 +912,13 @@ class Daemon:
     async def _kill(self, job: Job):
         """Kill the process tree and reap. The supervisor transitions state."""
         if job.pgid:
+            if job.id in self._preempted:
+                # a SIGSTOPped group ignores SIGTERM until resumed
+                self._preempted.remove(job.id)
+                try:
+                    os.killpg(job.pgid, signal.SIGCONT)
+                except ProcessLookupError:
+                    pass
             await asyncio.to_thread(runner.stop_group, job.pgid)
         proc = self._procs.get(job.id)
         if proc is not None:
