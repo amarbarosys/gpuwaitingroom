@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import signal
+import subprocess
 import sys
 import time
 from collections import deque
@@ -90,6 +91,8 @@ class Daemon:
         self._thermal_notified: set[str] = set()
         # waiting jobs already notified about a deadline escalation (one event)
         self._deadline_notified: set[str] = set()
+        # queue was idle and the on-idle hook already fired for this idle stretch
+        self._idle_fired = False
         self.state_path: Path | None = state_path
         self._last_state_write = 0.0
 
@@ -606,7 +609,11 @@ class Daemon:
                 self.db.add_event(job.id, WAITING, f"thermal hold: {temp_c}C")
             return
         self._thermal_notified.discard(job.id)
+        if self._idle_since is not None and self.on_idle_cmd:
+            subprocess.Popen(self.on_idle_cmd, shell=True, start_new_session=True)
+            log.info("on-idle refill hook fired: %s", self.on_idle_cmd)
         self._idle_since = None
+        self._idle_fired = False
         self._start_job(job)
 
     def _start_job(self, job: Job):
@@ -694,7 +701,10 @@ class Daemon:
         return False
 
     def _after_idle(self, now: float):
-        pass
+        if self.on_idle_cmd and not self._idle_fired:
+            self._idle_fired = True
+            subprocess.Popen(self.on_idle_cmd, shell=True, start_new_session=True)
+            log.info("on-idle hook fired: %s", self.on_idle_cmd)
 
     def _after_tick(self, now: float):
         self._maybe_write_state(now)

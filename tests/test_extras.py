@@ -115,3 +115,28 @@ class TestDeadlineBoost:
             await wait_terminal(client, blocker["job_id"])
             await d.stop()
         run(scenario())
+
+
+class TestOnIdleHook:
+    def test_fires_on_empty_queue_and_on_refill(self, tmp_path):
+        marker = tmp_path / "idle-hits.txt"
+
+        async def scenario():
+            d = boot(tmp_path, on_idle=f"printf fired >> {marker}")
+            await d.start()
+            client = AsyncClient(tmp_path / "gw.sock")
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and not marker.exists():
+                await asyncio.sleep(0.02)
+            assert marker.exists()
+            first_len = len(marker.read_text())
+            assert first_len > 0
+
+            r = await client.request("submit", spec={"cmd": ["true"], "client": "test"})
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and len(marker.read_text()) <= first_len:
+                await asyncio.sleep(0.02)
+            assert len(marker.read_text()) > first_len
+            await wait_terminal(client, r["job_id"])
+            await d.stop()
+        run(scenario())
