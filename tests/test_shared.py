@@ -73,3 +73,26 @@ def test_exclusive_joins_residents_but_is_never_joined(tmp_path, monkeypatch):
         await wait_state(client, late_shared, RUNNING)
         await d.stop()
     run(scenario())
+
+
+def test_run_wrapper_survives_daemon_restart(tmp_path, monkeypatch):
+    """A resident launched via `gpu-wait run` must not exit when gpu-waitd restarts."""
+    from gpuwaitingroom.cli import wait_resilient
+
+    async def scenario():
+        d1 = _boot(tmp_path, monkeypatch)
+        await d1.start()
+        client = AsyncClient(tmp_path / "gw.sock")
+        job = await _submit(client, 1.0, cmd=("sleep", "2"))
+        await wait_state(client, job, RUNNING)
+        waiter = asyncio.create_task(asyncio.to_thread(
+            wait_resilient, tmp_path / "gw.sock", job, 0.05))
+        await asyncio.sleep(0.2)
+        await d1.stop()          # socket gone; sleep keeps running
+        await asyncio.sleep(0.3)
+        d2 = _boot(tmp_path, monkeypatch)
+        await d2.start()
+        result = await asyncio.wait_for(waiter, 10)
+        assert result["state"] == "succeeded"
+        await d2.stop()
+    run(scenario())

@@ -87,6 +87,18 @@ def _build_spec(args: argparse.Namespace) -> dict:
     return spec
 
 
+def wait_resilient(socket_path, job_id: str, retry_s: float = 1.0) -> dict:
+    """`wait` that outlives daemon restarts: the job keeps running while the
+    socket is gone, so keep reconnecting until a terminal result arrives."""
+    while True:
+        try:
+            return Client(socket_path).request("wait", job_id=job_id)
+        except (OSError, RPCError) as exc:
+            if isinstance(exc, RPCError) and "connection closed" not in str(exc):
+                raise
+            time.sleep(retry_s)
+
+
 def _follow_logs(socket_path, job_id: str):
     """Like `_iter_stream(..., "logs", follow=True)` but retries while the
     job is still queued (no run_dir yet -> daemon answers "no log output
@@ -226,12 +238,16 @@ def cmd_run(client: Client, socket_path, args: argparse.Namespace) -> int:
 
     resp = client.request("submit", spec=_build_spec(args))
     job_id = resp["job_id"]
-    for msg in _follow_logs(socket_path, job_id):
-        text = msg.get("text")
-        if text:
-            sys.stdout.write(text)
-            sys.stdout.flush()
-    result = client.request("wait", job_id=job_id)
+    try:
+        for msg in _follow_logs(socket_path, job_id):
+            text = msg.get("text")
+            if text:
+                sys.stdout.write(text)
+                sys.stdout.flush()
+    except (OSError, RPCError) as exc:
+        # daemon restarted under us; the job survives, so do we
+        print(f"gpu-wait: log stream lost ({exc}); waiting for job {job_id}", file=sys.stderr)
+    result = wait_resilient(socket_path, job_id)
     if args.json:
         print(json.dumps(result, indent=2))
     state = result.get("state")
