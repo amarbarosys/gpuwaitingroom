@@ -103,6 +103,26 @@ def test_scan_excludes_gpu_fd_pid_with_zero_vram(tmp_path):
     assert 400 not in [p.pid for p in result]
 
 
+def test_scan_dedups_fds_sharing_a_drm_client_id(tmp_path):
+    _make_pid(
+        tmp_path,
+        600,
+        "python3",
+        ["python3", "worker.py"],
+        {},
+        {0: "/dev/dri/renderD128", 1: "/dev/dri/renderD128"},
+        {
+            0: "drm-client-id:\t55\ndrm-memory-vram:\t3145728 KiB\n",
+            1: "drm-client-id:\t55\ndrm-memory-vram:\t3145728 KiB\n",
+        },
+    )
+
+    result = procs.scan(str(tmp_path))
+
+    proc = next(p for p in result if p.pid == 600)
+    assert proc.vram_kib == 3145728
+
+
 def test_scan_robust_to_vanishing_fd(tmp_path, monkeypatch):
     _make_pid(
         tmp_path,

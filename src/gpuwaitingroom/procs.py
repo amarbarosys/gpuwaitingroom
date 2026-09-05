@@ -90,8 +90,16 @@ def _read_job_id(proc_dir: str, pid_entry: str) -> str | None:
 
 
 def _sum_vram_kib(proc_dir: str, pid_entry: str) -> int:
+    """Sum drm-memory-vram across this pid's fdinfo files.
+
+    Multiple fds can share one drm-client-id (e.g. dup'd fds, or several
+    fds opened against the same DRM client); count each client once so
+    VRAM isn't inflated by fd count. Entries with no client id (or the
+    old synthetic test fixtures) fall back to summing directly.
+    """
     fdinfo_dir = os.path.join(proc_dir, pid_entry, "fdinfo")
     total = 0
+    clients: dict[str, int] = {}
     try:
         entries = list(os.scandir(fdinfo_dir))
     except OSError:
@@ -102,18 +110,26 @@ def _sum_vram_kib(proc_dir: str, pid_entry: str) -> int:
                 text = f.read()
         except OSError:
             continue
+        entry_vram = 0
+        client_id = None
         for line in text.splitlines():
             key, _, value = line.partition(":")
-            if not key.startswith("drm-memory-vram"):
-                continue
+            key = key.strip()
             value = value.strip()
-            if value.endswith("KiB"):
-                value = value[: -len("KiB")].strip()
-            try:
-                total += int(value)
-            except ValueError:
-                continue
-    return total
+            if key == "drm-client-id":
+                client_id = value
+            elif key.startswith("drm-memory-vram"):
+                if value.endswith("KiB"):
+                    value = value[: -len("KiB")].strip()
+                try:
+                    entry_vram += int(value)
+                except ValueError:
+                    continue
+        if client_id is not None:
+            clients[client_id] = max(clients.get(client_id, 0), entry_vram)
+        else:
+            total += entry_vram
+    return total + sum(clients.values())
 
 
 def scan(proc_root: str = "/proc") -> list[ProcInfo]:
