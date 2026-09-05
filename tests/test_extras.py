@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from pathlib import Path
 
@@ -219,5 +220,33 @@ class TestPredictOp:
             assert resp["predicted_vram_gb"] == 2.0
             after = await client.request("list")
             assert after["jobs"] == before["jobs"]
+            await d.stop()
+        run(scenario())
+
+
+class TestCoisHook:
+    def test_heartbeat_and_complete_shell_out(self, tmp_path, monkeypatch):
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir()
+        log_path = tmp_path / "cois.log"
+        script = bin_dir / "cois"
+        script.write_text(f'#!/bin/sh\necho "$@" >> "{log_path}"\n')
+        script.chmod(0o755)
+        monkeypatch.setenv("PATH", f"{bin_dir}:{os.environ['PATH']}")
+
+        async def scenario():
+            d = boot(tmp_path)
+            await d.start()
+            client = AsyncClient(tmp_path / "gw.sock")
+            r = await client.request("submit", spec={
+                "cmd": ["sh", "-c", "sleep 0.1"], "cois_task": "T1", "client": "test"})
+            await wait_terminal(client, r["job_id"])
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and (
+                    not log_path.exists() or "complete" not in log_path.read_text()):
+                await asyncio.sleep(0.02)
+            text = log_path.read_text()
+            assert "task heartbeat T1" in text
+            assert "task complete T1" in text
             await d.stop()
         run(scenario())

@@ -704,6 +704,7 @@ class Daemon:
         if job.kind == "lease":
             self.db.update_job(job.id, started_at=now)
             transition(self.db, job.id, RUNNING, msg="lease granted")
+            self._cois_heartbeat(job)
             return
         fp = telemetry.fingerprint_of(job.spec.cmd) if job.spec.cmd else ""
         estimate = job.spec.estimated_vram_gb
@@ -733,6 +734,7 @@ class Daemon:
             update["fingerprint"] = fp
         self.db.update_job(job.id, **update)
         transition(self.db, job.id, RUNNING, msg=f"spawned pid {proc.pid}")
+        self._cois_heartbeat(job)
 
     # ---- seams filled by later phases
 
@@ -838,7 +840,26 @@ class Daemon:
                 "running": running, "queue": queue, "processes": processes}
 
     def _after_terminal(self, job_id: str, end_state: str):
-        pass
+        self._resume_preempted(time.monotonic())
+        self._cois_complete(job_id)
+
+    # ---- CoiOS Ring-2 hook (Phase 4)
+
+    def _cois_heartbeat(self, job: Job):
+        if job.spec.cois_task:
+            self._cois_shell("heartbeat", job.spec.cois_task)
+
+    def _cois_complete(self, job_id: str):
+        job = self.db.get_job(job_id)
+        if job is not None and job.spec.cois_task:
+            self._cois_shell("complete", job.spec.cois_task)
+
+    def _cois_shell(self, verb: str, task_id: str):
+        try:
+            subprocess.Popen(["cois", "task", verb, task_id],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            log.exception("cois task %s %s failed", verb, task_id)
 
     def _resume_preempted(self, now: float):
         if not self._preempted:
