@@ -77,6 +77,7 @@ ColumnLayout {
                     }
                     PlasmaComponents3.Label {
                         text: Util.formatGiB(modelData.vram_kib ? modelData.vram_kib * 1024 : 0) + " GiB"
+                              + (modelData.gtt_kib > 0 ? " (+" + Util.formatGiB(modelData.gtt_kib * 1024) + " GTT)" : "")
                     }
                     PlasmaComponents3.Label {
                         visible: modelData.managed === true && modelData.job_id

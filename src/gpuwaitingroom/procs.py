@@ -23,6 +23,7 @@ class ProcInfo:
     klass: str
     job_id: str | None
     managed: bool
+    gtt_kib: int = 0
 
 
 def classify(comm: str, cmdline: str) -> str:
@@ -89,7 +90,7 @@ def _read_job_id(proc_dir: str, pid_entry: str) -> str | None:
     return None
 
 
-def _sum_vram_kib(proc_dir: str, pid_entry: str) -> int:
+def _sum_vram_kib(proc_dir: str, pid_entry: str, key_prefix: str = "drm-memory-vram") -> int:
     """Sum drm-memory-vram across this pid's fdinfo files.
 
     Multiple fds can share one drm-client-id (e.g. dup'd fds, or several
@@ -118,7 +119,7 @@ def _sum_vram_kib(proc_dir: str, pid_entry: str) -> int:
             value = value.strip()
             if key == "drm-client-id":
                 client_id = value
-            elif key.startswith("drm-memory-vram"):
+            elif key.startswith(key_prefix):
                 if value.endswith("KiB"):
                     value = value[: -len("KiB")].strip()
                 try:
@@ -159,6 +160,7 @@ def scan(proc_root: str = "/proc") -> list[ProcInfo]:
                 comm=comm,
                 cmdline=cmdline,
                 vram_kib=vram_kib,
+                gtt_kib=_sum_vram_kib(proc_root, pid_entry, "drm-memory-gtt"),
                 klass=classify(comm, cmdline),
                 job_id=job_id,
                 managed=job_id is not None,

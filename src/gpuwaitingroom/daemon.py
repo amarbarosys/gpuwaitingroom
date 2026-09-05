@@ -862,7 +862,7 @@ class Daemon:
             queue.append({"id": j.id, "cmd": " ".join(j.spec.cmd or []),
                           "effective_priority": effective_priority(j, now),
                           "predicted_wall_s": telemetry.predict_wall(self.db, fp) if fp else None})
-        processes = [{"pid": pr.pid, "name": pr.comm, "vram_kib": pr.vram_kib,
+        processes = [{"pid": pr.pid, "name": pr.comm, "vram_kib": pr.vram_kib, "gtt_kib": pr.gtt_kib,
                       "klass": pr.klass, "job_id": pr.job_id, "managed": pr.managed}
                      for pr in sorted(procs.scan(), key=lambda x: -x.vram_kib)]
         return {"ts": now, "telemetry": telemetry_block, "ring": gpu.get("ring", []),

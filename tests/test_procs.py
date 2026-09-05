@@ -182,3 +182,10 @@ def test_classify_fallback_other():
 def test_classify_case_insensitive():
     assert procs.classify("Python3", "PYTHON3 -m COMFY main.py") == "comfyui"
     assert procs.classify("LLAMA-SERVER", "LLAMA-SERVER") == "llama-server"
+
+
+def test_scan_reports_gtt_separately(tmp_path):
+    _make_pid(tmp_path, 42, "ghostty", ["ghostty"], {}, {0: "/dev/dri/renderD128"},
+              {0: "drm-client-id: 7\ndrm-memory-vram: 1024 KiB\ndrm-memory-gtt: 512 KiB\n"})
+    (info,) = procs.scan(str(tmp_path))
+    assert (info.vram_kib, info.gtt_kib) == (1024, 512)
