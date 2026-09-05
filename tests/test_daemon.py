@@ -174,6 +174,26 @@ class TestLifecycle:
             await d.stop()
         run(scenario())
 
+    def test_follow_streams_output_written_before_attach(self, tmp_path):
+        # `gpu-wait run` submits, then attaches: a fast job's first lines are
+        # already on disk. follow must replay them, or every parameter a job
+        # prints at start-up is lost to the caller reading it back.
+        async def scenario():
+            d = boot(tmp_path)
+            await d.start()
+            client = AsyncClient(tmp_path / "gw.sock")
+            r = await client.request("submit", spec={
+                "cmd": ["sh", "-c", "echo first-line; echo second-line"]})
+            jid = r["job_id"]
+            await client.request("wait", job_id=jid, timeout=10)
+            msgs = await client.stream("logs", job_id=jid, follow=True)
+            text = "".join(m.get("text", "") for m in msgs)
+            assert "first-line" in text and "second-line" in text
+            tailed = await client.stream("logs", job_id=jid, follow=True, since_end=True)
+            assert "first-line" not in "".join(m.get("text", "") for m in tailed)
+            await d.stop()
+        run(scenario())
+
     def test_logs_tail_and_wait_result(self, tmp_path):
         async def scenario():
             d = boot(tmp_path)

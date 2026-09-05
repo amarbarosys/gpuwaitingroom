@@ -334,7 +334,15 @@ class Daemon:
                 writer.write(encode({"ok": True, "done": True}))
                 await writer.drain()
                 return True
-            offsets = {name: _size(base / name) for name in ("stdout.log", "stderr.log")}
+            # `gpu-wait run` attaches AFTER submitting, so anything the job
+            # printed before the follower arrived is already on disk. Starting
+            # the offsets at the current size silently dropped exactly that
+            # head -- the first lines of a run, which is where a job prints the
+            # parameters a caller reads back. Follow from 0 unless the client
+            # explicitly wants tail-then-follow.
+            start_at_end = bool(req.get("since_end"))
+            offsets = {name: (_size(base / name) if start_at_end else 0)
+                       for name in ("stdout.log", "stderr.log")}
             while True:
                 for name in ("stdout.log", "stderr.log"):
                     path = base / name

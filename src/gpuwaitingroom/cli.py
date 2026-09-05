@@ -99,13 +99,14 @@ def wait_resilient(socket_path, job_id: str, retry_s: float = 1.0) -> dict:
             time.sleep(retry_s)
 
 
-def _follow_logs(socket_path, job_id: str):
+def _follow_logs(socket_path, job_id: str, since_end: bool = False):
     """Like `_iter_stream(..., "logs", follow=True)` but retries while the
     job is still queued (no run_dir yet -> daemon answers "no log output
     yet" instead of streaming)."""
     while True:
         try:
-            yield from _iter_stream(socket_path, "logs", job_id=job_id, follow=True)
+            yield from _iter_stream(socket_path, "logs", job_id=job_id, follow=True,
+                                    since_end=since_end)
             return
         except RPCError as exc:
             if str(exc) != "no log output yet":
@@ -315,7 +316,7 @@ def cmd_list(client: Client, args: argparse.Namespace) -> int:
 
 
 def cmd_logs(client: Client, socket_path, args: argparse.Namespace) -> int:
-    stream = (_follow_logs(socket_path, args.job_id) if args.follow else
+    stream = (_follow_logs(socket_path, args.job_id, since_end=True) if args.follow else
               _iter_stream(socket_path, "logs", job_id=args.job_id, tail=args.tail))
     for msg in stream:
         if msg.get("done"):
