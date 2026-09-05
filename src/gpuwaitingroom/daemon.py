@@ -657,6 +657,21 @@ class Daemon:
         return {}
 
     def _dep_blocked(self, job: Job) -> bool:
+        parent_id = job.spec.after
+        if not parent_id:
+            return False
+        parent = self.db.get_job(parent_id)
+        if parent is None or parent.state not in TERMINAL:
+            if job.id not in self._dep_notified:
+                self._dep_notified.add(job.id)
+                self.db.add_event(job.id, WAITING,
+                                  f"blocked on dependency {parent_id}")
+            return True
+        if job.spec.after_success and parent.state != SUCCEEDED:
+            self._force_terminal(job, FAILED, "dependency failed")
+            self._after_terminal(job.id, FAILED)
+            return True
+        self._dep_notified.discard(job.id)
         return False
 
     def _after_idle(self, now: float):
