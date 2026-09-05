@@ -4,11 +4,35 @@ from __future__ import annotations
 
 import asyncio
 import time
+from pathlib import Path
 
+from gpuwaitingroom import telemetry
 from gpuwaitingroom.daemon import Daemon
 from gpuwaitingroom.db import new_job_id
 from gpuwaitingroom.models import FAILED, RUNNING, SUCCEEDED, WAITING, Job, JobSpec
 from gpuwaitingroom.protocol import AsyncClient
+
+
+def _write(path: Path, content) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(content))
+
+
+def make_fake_card(root, name="card1", vram_total=25 * 1024**3, vram_used=1_000_000,
+                    busy=5, temp_milli=40_000, power_micro=150_000_000):
+    device = root / name / "device"
+    _write(device / "mem_info_vram_total", vram_total)
+    _write(device / "mem_info_vram_used", vram_used)
+    _write(device / "gpu_busy_percent", busy)
+    _write(device / "hwmon" / "hwmon0" / "temp1_input", temp_milli)
+    _write(device / "hwmon" / "hwmon0" / "power1_average", power_micro)
+    return device
+
+
+def proc_state(pid: int) -> str:
+    stat = Path(f"/proc/{pid}/stat").read_text()
+    close = stat.rfind(")")
+    return stat[close + 2:].split()[0]
 
 
 def boot(paths, **kw) -> Daemon:
@@ -138,5 +162,43 @@ class TestOnIdleHook:
                 await asyncio.sleep(0.02)
             assert len(marker.read_text()) > first_len
             await wait_terminal(client, r["job_id"])
+            await d.stop()
+        run(scenario())
+
+
+class TestPreempt:
+    def test_preemptible_job_stopped_then_resumed(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(telemetry, "kfd_holder_pids", lambda *a, **kw: set())
+        device = make_fake_card(tmp_path, vram_total=25 * 1024**3)
+
+        async def scenario():
+            d = boot(tmp_path, card_dir=str(device), sample_interval_s=0.02)
+            await d.start()
+            client = AsyncClient(tmp_path / "gw.sock")
+            long_job = await client.request("submit", spec={
+                "cmd": ["sleep", "5"], "preemptible": True,
+                "estimated_vram_gb": 10.0, "client": "test"})
+            job = await wait_state(client, long_job["job_id"], RUNNING)
+            pid = job["pid"]
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and d._latest_sample is None:
+                await asyncio.sleep(0.02)
+
+            urgent = await client.request("submit", spec={
+                "cmd": ["true"], "priority": 95, "estimated_vram_gb": 10.0,
+                "client": "test"})
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and proc_state(pid) != "T":
+                await asyncio.sleep(0.02)
+            assert proc_state(pid) == "T"
+
+            await wait_terminal(client, urgent["job_id"])
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and proc_state(pid) == "T":
+                await asyncio.sleep(0.02)
+            assert proc_state(pid) in ("S", "R")
+
+            await client.request("cancel", job_id=long_job["job_id"])
+            await wait_terminal(client, long_job["job_id"])
             await d.stop()
         run(scenario())

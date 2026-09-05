@@ -592,11 +592,14 @@ class Daemon:
     # ---- admission
 
     def _admit(self, now: float):
-        if self.db.active_jobs():
-            return
+        active = self.db.active_jobs()
         waiting = self.db.list_jobs(state=WAITING)
         waiting = [j for j in waiting if not self._dep_blocked(j)]
-        job = pick_next(waiting, now, self._boosts(now))
+        boosts = self._boosts(now)
+        if active:
+            self._try_preempt(active, waiting, now, boosts)
+            return
+        job = pick_next(waiting, now, boosts)
         if job is None:
             if self._idle_since is None:
                 self._idle_since = time.monotonic()
@@ -615,6 +618,40 @@ class Daemon:
         self._idle_since = None
         self._idle_fired = False
         self._start_job(job)
+
+    def _try_preempt(self, active: list[Job], waiting: list[Job], now: float,
+                      boosts: dict[str, int]) -> bool:
+        """Preempt the sole running preemptible job for a priority>=90 arrival.
+
+        Only when both jobs' declared VRAM fits the card at once -- the
+        preempted process keeps its allocation while stopped.
+        """
+        if len(active) != 1:
+            return False
+        running_job = active[0]
+        if (running_job.state != RUNNING or running_job.kind != "job"
+                or not running_job.spec.preemptible):
+            return False
+        incoming = pick_next(waiting, now, boosts)
+        if incoming is None or incoming.priority < 90:
+            return False
+        r_est = running_job.spec.estimated_vram_gb
+        i_est = incoming.spec.estimated_vram_gb
+        total = self._latest_sample.get("vram_total") if self._latest_sample else None
+        if r_est is None or i_est is None or total is None:
+            return False
+        if (r_est + i_est) * 1024**3 > total:
+            return False
+        if running_job.pgid:
+            try:
+                os.killpg(running_job.pgid, signal.SIGSTOP)
+            except ProcessLookupError:
+                return False
+        self._preempted.append(running_job.id)
+        self.db.add_event(running_job.id, RUNNING,
+                          f"preempted by {incoming.id} (priority {incoming.priority})")
+        self._start_job(incoming)
+        return True
 
     def _start_job(self, job: Job):
         now = time.time()
@@ -767,7 +804,21 @@ class Daemon:
         pass
 
     def _resume_preempted(self, now: float):
-        pass
+        if not self._preempted:
+            return
+        active = self.db.active_jobs()
+        if any(j.id not in self._preempted for j in active):
+            return  # preemptor (or something else) still holds the slot
+        job_id = self._preempted.pop(0)
+        job = self.db.get_job(job_id)
+        if job is None:
+            return
+        if job.pgid:
+            try:
+                os.killpg(job.pgid, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+        self.db.add_event(job.id, RUNNING, "resumed after preemptor ended")
 
     # ---- recovery
 
