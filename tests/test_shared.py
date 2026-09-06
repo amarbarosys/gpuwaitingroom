@@ -88,7 +88,7 @@ def test_run_wrapper_survives_daemon_restart(tmp_path, monkeypatch):
         waiter = asyncio.create_task(asyncio.to_thread(
             wait_resilient, tmp_path / "gw.sock", job, 0.05))
         await asyncio.sleep(0.2)
-        await d1.stop()          # socket gone; sleep keeps running
+        await asyncio.wait_for(d1.stop(), 3)   # must not block on the open wait stream
         await asyncio.sleep(0.3)
         d2 = _boot(tmp_path, monkeypatch)
         await d2.start()

@@ -47,7 +47,10 @@ class Client:
     def request(self, op: str, **kw) -> dict:
         with self._connect() as s:
             s.sendall(encode({"op": op, **kw}))
-            return check(json.loads(s.makefile("rb").readline()))
+            line = s.makefile("rb").readline()
+            if not line:
+                return check({"ok": False, "error": "connection closed"})
+            return check(json.loads(line))
 
     def stream(self, op: str, **kw) -> list[dict]:
         """Read all NDJSON response lines until the op's terminal ack."""

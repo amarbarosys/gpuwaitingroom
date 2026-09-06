@@ -68,8 +68,7 @@ def _build_spec(args: argparse.Namespace) -> dict:
         spec["estimated_vram_gb"] = args.vram
     if args.timeout is not None:
         spec["timeout_s"] = args.timeout
-    if args.cwd:
-        spec["cwd"] = args.cwd
+    spec["cwd"] = args.cwd or os.getcwd()
     if args.env:
         spec["env"] = _parse_env_args(args.env)
     if args.preemptible:
@@ -142,7 +141,7 @@ def _add_submit_args(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--priority", type=int, default=0)
     sp.add_argument("--vram", type=float, default=None)
     sp.add_argument("--timeout", type=float, default=None)
-    sp.add_argument("--cwd", default=None)
+    sp.add_argument("--cwd", default=None, help="working directory for the job (default: the caller's cwd)")
     sp.add_argument("--env", action="append", default=[])
     sp.add_argument("--preemptible", action="store_true")
     sp.add_argument("--shared", action="store_true",

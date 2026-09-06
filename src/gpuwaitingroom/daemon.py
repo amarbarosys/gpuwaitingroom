@@ -411,6 +411,9 @@ class Daemon:
         """Graceful stop: running jobs stay alive for re-attachment."""
         if self._server is not None:
             self._server.close()
+            # long-lived `wait`/`logs` streams (resident wrappers) would block
+            # wait_closed forever; drop them, clients reconnect
+            self._server.close_clients()
             await self._server.wait_closed()
             self._server = None
         if self._tick_task is not None:
