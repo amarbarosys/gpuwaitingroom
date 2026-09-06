@@ -119,6 +119,16 @@ Response: `{"ok": true, "queue_position": int, "predicted_start_s": float, "pred
 - `predicted_vram_gb`: `spec.estimated_vram_gb` if given, else the
   fingerprint's predicted peak, else `null`.
 
+## `stats`
+
+Request: `{"op": "stats", "days": float (default 7), "limit": int (default 20)}`.
+Response: totals over terminal jobs that ended in the window (`jobs`,
+`succeeded`, `failed`, `cancelled`, `busy_s`, `median_queue_wait_s`) plus
+`rows`: one entry per fingerprint (`cmd`, `client`, `runs`, `succeeded`,
+`failed`, `cancelled`, `median_wall_s`, `total_wall_s`,
+`median_peak_vram_gb`, `median_queue_wait_s`), sorted by `total_wall_s`.
+Medians use succeeded runs only; queue wait is `started_at - submitted_at`.
+
 ## `version`
 
 Request: `{"op": "version"}`. Response: `{"ok": true, "version": "0.1.0"}`.

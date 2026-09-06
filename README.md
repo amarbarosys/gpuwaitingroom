@@ -31,6 +31,7 @@ gpu-wait logs <id> [-f]                                         # tail or follow
 gpu-wait cancel <id>                                             # cancel waiting or kill running
 gpu-wait wait <id>                                               # block until terminal, print result
 gpu-wait gpu                                                     # telemetry snapshot
+gpu-wait stats [--days 7] [--limit 20]                          # who used the GPU: per-command runs, wall, VRAM, queue wait
 gpu-wait submit --dry-run --priority 90 -- python train.py       # predicted queue position/start/VRAM, submits nothing
 ```
 

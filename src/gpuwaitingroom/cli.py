@@ -193,6 +193,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("gpu")
     sp.add_argument("--json", action="store_true")
 
+    sp = sub.add_parser("stats", help="usage summary of finished jobs")
+    sp.add_argument("--days", type=float, default=7)
+    sp.add_argument("--limit", type=int, default=20)
+    sp.add_argument("--json", action="store_true")
+
     return p
 
 
@@ -373,6 +378,38 @@ def cmd_gpu(client: Client, args: argparse.Namespace) -> int:
     return 0
 
 
+def fmt_s(x: float | None) -> str:
+    return "-" if x is None else f"{x:.0f}s" if x < 600 else f"{x / 60:.0f}m"
+
+
+def _short_cmd(cmd: str | None, width: int = 70) -> str:
+    """Basename every path token so the model/script name survives truncation."""
+    toks = [t.rsplit("/", 1)[-1] if "/" in t else t for t in (cmd or "").split()]
+    return " ".join(toks)[:width]
+
+
+def cmd_stats(client: Client, args: argparse.Namespace) -> int:
+    resp = client.request("stats", days=args.days, limit=args.limit)
+    if args.json:
+        print(json.dumps(resp, indent=2))
+        return 0
+    print(f"last {resp['days']:.0f}d: {resp['jobs']} jobs "
+          f"({resp['succeeded']} ok / {resp['failed']} failed / "
+          f"{resp['cancelled']} cancelled), gpu busy {fmt_s(resp['busy_s'])}, "
+          f"median queue wait {fmt_s(resp['median_queue_wait_s'])}")
+    if not resp["rows"]:
+        return 0
+    print(f"{'RUNS':>4} {'OK':>3} {'FAIL':>4} {'WALL~':>6} {'TOTAL':>6} "
+          f"{'VRAM~':>5} {'WAIT~':>6} {'CLIENT':<8} CMD")
+    for r in resp["rows"]:
+        vram = "-" if r["median_peak_vram_gb"] is None else f"{r['median_peak_vram_gb']:.1f}"
+        print(f"{r['runs']:>4} {r['succeeded']:>3} {r['failed']:>4} "
+              f"{fmt_s(r['median_wall_s']):>6} {fmt_s(r['total_wall_s']):>6} "
+              f"{vram:>5} {fmt_s(r['median_queue_wait_s']):>6} "
+              f"{r['client'] or '-':<8} {_short_cmd(r['cmd'])}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     socket_path = config.default_socket()
@@ -396,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_version(client, args)
         if args.command == "gpu":
             return cmd_gpu(client, args)
+        if args.command == "stats":
+            return cmd_stats(client, args)
         return 1
     except RPCError as exc:
         print(f"gpu-wait: {exc}", file=sys.stderr)

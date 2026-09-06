@@ -123,6 +123,8 @@ class Daemon:
                 await self._respond(writer, self.op_gpu(req))
             elif op == "predict":
                 await self._respond(writer, self.op_predict(req))
+            elif op == "stats":
+                await self._respond(writer, self.op_stats(req))
             elif op == "version":
                 await self._respond(writer, {"ok": True, "version": __version__})
             else:
@@ -211,6 +213,51 @@ class Daemon:
             rows.append(p)
         return {"ok": True, "jobs": rows,
                 "queue_depth": len([j for j in all_jobs if j.state == WAITING])}
+
+    def op_stats(self, req: dict) -> dict:
+        """Aggregate terminal jobs: totals, queue wait, and per-fingerprint rows."""
+        days = req.get("days")
+        since = time.time() - float(7 if days is None else days) * 86400
+        limit = int(req.get("limit") if req.get("limit") is not None else 20)
+        jobs = [j for j in self.db.list_jobs()
+                if j.state in TERMINAL and j.ended_at and j.ended_at >= since]
+        by_fp: dict[str, list] = {}
+        for j in jobs:
+            by_fp.setdefault(j.fingerprint or "-", []).append(j)
+
+        def med(xs):
+            xs = sorted(x for x in xs if x is not None)
+            return xs[len(xs) // 2] if xs else None
+
+        rows = []
+        for fp, js in by_fp.items():
+            ok = [j for j in js if j.state == SUCCEEDED]
+            rows.append({
+                "fingerprint": fp,
+                "cmd": " ".join(js[0].spec.cmd)[:200] if js[0].kind == "job" else None,
+                "client": js[0].spec.client,
+                "runs": len(js),
+                "succeeded": len(ok),
+                "failed": sum(j.state == FAILED for j in js),
+                "cancelled": sum(j.state == CANCELLED for j in js),
+                "median_wall_s": med([j.wall_s for j in ok]),
+                "total_wall_s": sum(j.wall_s or 0 for j in js),
+                "median_peak_vram_gb": med([j.peak_vram_gb for j in ok]),
+                "median_queue_wait_s": med([j.started_at - j.submitted_at
+                                            for j in js if j.started_at]),
+            })
+        rows.sort(key=lambda r: r["total_wall_s"], reverse=True)
+        return {
+            "ok": True, "days": (time.time() - since) / 86400,
+            "jobs": len(jobs),
+            "succeeded": sum(j.state == SUCCEEDED for j in jobs),
+            "failed": sum(j.state == FAILED for j in jobs),
+            "cancelled": sum(j.state == CANCELLED for j in jobs),
+            "busy_s": sum(j.wall_s or 0 for j in jobs),
+            "median_queue_wait_s": med([j.started_at - j.submitted_at
+                                        for j in jobs if j.started_at]),
+            "rows": rows[:limit],
+        }
 
     def op_gpu(self, req: dict) -> dict:
         sample = self._latest_sample or {}

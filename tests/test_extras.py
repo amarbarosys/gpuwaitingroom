@@ -291,3 +291,29 @@ class TestCoisHook:
             assert "task complete T1" in text
             await d.stop()
         run(scenario())
+
+
+def test_stats_aggregates_terminal_jobs(tmp_path):
+    from gpuwaitingroom.protocol import AsyncClient
+    from test_daemon import boot, run, wait_terminal
+
+    async def scenario():
+        d = boot(tmp_path)
+        await d.start()
+        client = AsyncClient(tmp_path / "gw.sock")
+        ids = []
+        for cmd in (["true"], ["true"], ["false"]):
+            r = await client.request("submit", spec={"cmd": cmd, "client": "test"})
+            ids.append(r["job_id"])
+        for jid in ids:
+            await wait_terminal(client, jid)
+        resp = await client.request("stats", days=1)
+        assert resp["jobs"] == 3 and resp["succeeded"] == 2 and resp["failed"] == 1
+        assert resp["median_queue_wait_s"] is not None
+        fps = {r["cmd"]: r for r in resp["rows"]}
+        assert fps["true"]["runs"] == 2 and fps["true"]["succeeded"] == 2
+        assert fps["false"]["failed"] == 1 and fps["false"]["median_wall_s"] is None
+        empty = await client.request("stats", days=0)
+        assert empty["jobs"] == 0 and empty["rows"] == []
+        await d.stop()
+    run(scenario())
