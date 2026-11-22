@@ -90,65 +90,91 @@ def _read_job_id(proc_dir: str, pid_entry: str) -> str | None:
     return None
 
 
-def _sum_vram_kib(proc_dir: str, pid_entry: str, key_prefix: str = "drm-memory-vram") -> int:
-    """Sum drm-memory-vram across this pid's fdinfo files.
+_UNIT_KIB = {"": 1 / 1024, "B": 1 / 1024, "KiB": 1, "MiB": 1024, "GiB": 1024**2}
 
-    Multiple fds can share one drm-client-id (e.g. dup'd fds, or several
-    fds opened against the same DRM client); count each client once so
-    VRAM isn't inflated by fd count. Entries with no client id (or the
-    old synthetic test fixtures) fall back to summing directly.
+
+def _parse_kib(value: str) -> int | None:
+    """"127904 KiB" / "3 MiB" / "0" -> KiB."""
+    num, _, unit = value.strip().partition(" ")
+    try:
+        return int(int(num) * _UNIT_KIB[unit.strip()])
+    except (ValueError, KeyError):
+        return None
+
+
+def _client_memory(text: str, region: str) -> tuple[str | None, str | None, int]:
+    """(pdev, client id, KiB in region) for one DRM fdinfo file.
+
+    amdgpu reports drm-total-<region> (every BO the client holds) next to the
+    legacy drm-memory-<region>, which equals drm-resident-<region>: measured
+    2026-09-16 on the 7900 XTX, a ghostty client showed 30 GiB resident on a
+    24 GiB card against 125 MiB total, and summing resident over all clients
+    gave 54 GiB while mem_info_vram_used said 9.9 GiB (drm-total: 9.8 GiB).
+    Use drm-total when present, fall back to drm-memory-<region>*.
+    """
+    fields: dict[str, str] = {}
+    for line in text.splitlines():
+        key, _, value = line.partition(":")
+        fields[key.strip()] = value.strip()
+    total = f"drm-total-{region}"
+    if total in fields:
+        kib = _parse_kib(fields[total]) or 0
+    else:
+        kib = sum(_parse_kib(v) or 0 for k, v in fields.items()
+                  if k.startswith(f"drm-memory-{region}"))
+    return fields.get("drm-pdev"), fields.get("drm-client-id"), kib
+
+
+def _gpu_memory_kib(proc_dir: str, pid_entry: str, seen: set, pdev: str | None) -> tuple[int, int]:
+    """(VRAM KiB, GTT KiB) for one pid, counting each DRM client once.
+
+    Several fds (dup'd, or inherited across fork) can share a client id; `seen`
+    holds (pdev, client id) pairs already counted for earlier pids. With
+    `pdev` set, clients of other GPUs (the iGPU) are skipped. Entries with no
+    client id (synthetic fixtures) are summed as they are.
     """
     fdinfo_dir = os.path.join(proc_dir, pid_entry, "fdinfo")
-    total = 0
-    clients: dict[str, int] = {}
+    vram = gtt = 0
     try:
         entries = list(os.scandir(fdinfo_dir))
     except OSError:
-        return 0
+        return 0, 0
     for entry in entries:
         try:
             with open(entry.path) as f:
                 text = f.read()
         except OSError:
             continue
-        entry_vram = 0
-        client_id = None
-        for line in text.splitlines():
-            key, _, value = line.partition(":")
-            key = key.strip()
-            value = value.strip()
-            if key == "drm-client-id":
-                client_id = value
-            elif key.startswith(key_prefix):
-                if value.endswith("KiB"):
-                    value = value[: -len("KiB")].strip()
-                try:
-                    entry_vram += int(value)
-                except ValueError:
-                    continue
+        client_pdev, client_id, v = _client_memory(text, "vram")
+        if pdev is not None and client_pdev is not None and client_pdev != pdev:
+            continue
         if client_id is not None:
-            clients[client_id] = max(clients.get(client_id, 0), entry_vram)
-        else:
-            total += entry_vram
-    return total + sum(clients.values())
+            if (client_pdev, client_id) in seen:
+                continue
+            seen.add((client_pdev, client_id))
+        vram += v
+        gtt += _client_memory(text, "gtt")[2]
+    return vram, gtt
 
 
-def scan(proc_root: str = "/proc") -> list[ProcInfo]:
-    """Scan proc_root for processes holding VRAM via drm-memory-vram fdinfo accounting.
+def scan(proc_root: str = "/proc", pdev: str | None = None) -> list[ProcInfo]:
+    """Scan proc_root for processes holding VRAM via DRM fdinfo accounting.
 
+    `pdev` (PCI address, e.g. "0000:03:00.0") limits the scan to one GPU.
     Cost guard: fdinfo is only read for pids that hold an open fd pointing at
     /dev/dri/* or /dev/kfd; fdinfo of non-GPU processes is skipped entirely.
     """
     results: list[ProcInfo] = []
     try:
-        pid_entries = [e.name for e in os.scandir(proc_root) if e.name.isdigit()]
+        pid_entries = sorted((e.name for e in os.scandir(proc_root) if e.name.isdigit()), key=int)
     except OSError:
         return results
 
+    seen: set = set()
     for pid_entry in pid_entries:
         if not _has_gpu_fd(proc_root, pid_entry):
             continue
-        vram_kib = _sum_vram_kib(proc_root, pid_entry)
+        vram_kib, gtt_kib = _gpu_memory_kib(proc_root, pid_entry, seen, pdev)
         if vram_kib <= 0:
             continue
         comm = _read_comm(proc_root, pid_entry)
@@ -160,7 +186,7 @@ def scan(proc_root: str = "/proc") -> list[ProcInfo]:
                 comm=comm,
                 cmdline=cmdline,
                 vram_kib=vram_kib,
-                gtt_kib=_sum_vram_kib(proc_root, pid_entry, "drm-memory-gtt"),
+                gtt_kib=gtt_kib,
                 klass=classify(comm, cmdline),
                 job_id=job_id,
                 managed=job_id is not None,
@@ -169,3 +195,28 @@ def scan(proc_root: str = "/proc") -> list[ProcInfo]:
 
     results.sort(key=lambda p: p.vram_kib, reverse=True)
     return results
+
+
+def job_pids(job_id: str, proc_root: str = "/proc") -> list[int]:
+    """Every process still carrying GPU_WAITING_ROOM_JOB=job_id.
+
+    The environment survives setsid and reparenting, so this finds a server the
+    job detached from its process group, which killpg never reaches.
+    """
+    try:
+        entries = [e.name for e in os.scandir(proc_root) if e.name.isdigit()]
+    except OSError:
+        return []
+    return sorted(int(e) for e in entries if _read_job_id(proc_root, e) == job_id)
+
+
+def signal_job(job_id: str, sig: int, proc_root: str = "/proc") -> list[int]:
+    """Send sig to every process tagged with job_id; returns the pids signalled."""
+    sent = []
+    for pid in job_pids(job_id, proc_root):
+        try:
+            os.kill(pid, sig)
+            sent.append(pid)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return sent

@@ -3,14 +3,15 @@
     "Id": "org.amarbaro.gpuwaitingroom",
     "Name": "GPU Waiting Room",
     "Description": "Live AI GPU activity: VRAM usage, processes, and job queue",
-    "Version": "0.1.0",
+    "Version": "0.3.3",
     "Category": "System Information",
     "License": "MIT",
     "Authors": [
       {
         "Name": "Mario"
       }
-    ]
+    ],
+    "Website": "https://amarbaro.org"
   },
   "X-Plasma-API": "declarativeappletscript",
   "KPackageStructure": "Plasma/Applet",

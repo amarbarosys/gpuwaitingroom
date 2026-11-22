@@ -1,49 +1,41 @@
 import QtQuick 2.15
 import QtQuick.Layouts 1.15
-import org.kde.plasma.core as PlasmaCore
 import org.kde.kirigami as Kirigami
 import org.kde.plasma.components 3.0 as PlasmaComponents3
 import "util.js" as Util
 
+// Processes holding VRAM. Queue-managed ones are listed with their job's
+// title; desktop and unmanaged ones fold into one line each, click to show.
 ColumnLayout {
     id: procSection
 
     property var processList: []
+    property var jobTitles: ({})  // job id -> title
 
-    // grouped by klass, each group sorted by vram_kib desc; groups themselves
-    // ordered alphabetically by klass name for a stable, predictable layout
-    readonly property var groupedModel: _buildGroups(processList)
+    readonly property var managed: _pick(function (p) { return p.managed === true })
+    readonly property var desktop: _pick(function (p) { return p.managed !== true && p.klass === "desktop" })
+    readonly property var unmanaged: _pick(function (p) { return p.managed !== true && p.klass !== "desktop" })
+    property bool showAll: false
+    property bool toggleDesktop: false
+    property bool toggleUnmanaged: false
+    readonly property bool showDesktop: showAll !== toggleDesktop
+    readonly property bool showUnmanaged: showAll !== toggleUnmanaged
 
-    function _buildGroups(list) {
-        var groups = {}
-        var order = []
-        for (var i = 0; i < list.length; i++) {
-            var p = list[i]
-            var klass = p.klass ? p.klass : "other"
-            if (!groups[klass]) {
-                groups[klass] = []
-                order.push(klass)
-            }
-            groups[klass].push(p)
-        }
-        for (var k in groups) {
-            groups[k].sort(function (a, b) {
-                return (b.vram_kib ? b.vram_kib : 0) - (a.vram_kib ? a.vram_kib : 0)
-            })
-        }
-        order.sort()
-        var result = []
-        for (var j = 0; j < order.length; j++)
-            result.push({ klass: order[j], items: groups[order[j]] })
-        return result
+    function _pick(pred) {
+        var out = processList.filter(pred)
+        out.sort(function (a, b) { return (b.vram_kib || 0) - (a.vram_kib || 0) })
+        return out
+    }
+    function _gib(list) {
+        var kib = 0
+        for (var i = 0; i < list.length; i++)
+            kib += list[i].vram_kib || 0
+        return Util.formatGiB(kib * 1024)
     }
 
     spacing: Kirigami.Units.smallSpacing
 
-    PlasmaComponents3.Label {
-        text: "Processes"
-        font.bold: true
-    }
+    SectionTitle { text: "Processes" }
 
     PlasmaComponents3.Label {
         visible: procSection.processList.length === 0
@@ -51,46 +43,73 @@ ColumnLayout {
         opacity: 0.7
     }
 
-    Repeater {
-        model: procSection.groupedModel
-        delegate: ColumnLayout {
-            id: groupDelegate
+    component ProcRow: RowLayout {
+        required property var modelData
+        Layout.fillWidth: true
+        Layout.leftMargin: Kirigami.Units.gridUnit
+
+        PlasmaComponents3.Label {
             Layout.fillWidth: true
-            required property var modelData
+            Layout.preferredWidth: 1  // elide instead of widening the popup
+            elide: Text.ElideRight
+            maximumLineCount: 1
+            text: (modelData.name ? modelData.name : "?")
+                  + (modelData.job_id && procSection.jobTitles[modelData.job_id]
+                     ? " · " + procSection.jobTitles[modelData.job_id] : "")
+        }
+        PlasmaComponents3.Label {
+            text: Util.formatGiB(modelData.vram_kib ? modelData.vram_kib * 1024 : 0) + " GiB"
+                  + (modelData.gtt_kib > 0 ? " +" + Util.formatGiB(modelData.gtt_kib * 1024) + " GTT" : "")
+            opacity: 0.8
+            font.features: { "tnum": 1 }
+        }
+    }
 
-            PlasmaComponents3.Label {
-                text: groupDelegate.modelData.klass
-                opacity: 0.8
-                font.italic: true
-            }
+    component FoldLine: PlasmaComponents3.Label {
+        property bool open: false
+        signal toggled()
+        Layout.fillWidth: true
+        Layout.minimumHeight: Kirigami.Units.gridUnit * 1.8
+        verticalAlignment: Text.AlignVCenter
+        opacity: hover.hovered ? 1 : 0.8
+        Behavior on opacity { NumberAnimation { duration: Kirigami.Units.shortDuration } }
+        HoverHandler { id: hover; cursorShape: Qt.PointingHandCursor }
+        TapHandler { onTapped: parent.toggled() }
+    }
 
-            Repeater {
-                model: groupDelegate.modelData.items
-                delegate: RowLayout {
-                    Layout.fillWidth: true
-                    required property var modelData
+    Repeater {
+        model: procSection.managed
+        delegate: ProcRow {}
+    }
 
-                    PlasmaComponents3.Label {
-                        Layout.fillWidth: true
-                        elide: Text.ElideRight
-                        text: modelData.name ? modelData.name : "?"
-                    }
-                    PlasmaComponents3.Label {
-                        text: Util.formatGiB(modelData.vram_kib ? modelData.vram_kib * 1024 : 0) + " GiB"
-                              + (modelData.gtt_kib > 0 ? " (+" + Util.formatGiB(modelData.gtt_kib * 1024) + " GTT)" : "")
-                    }
-                    PlasmaComponents3.Label {
-                        visible: modelData.managed === true && modelData.job_id
-                        text: "job " + modelData.job_id
-                        opacity: 0.7
-                    }
-                    PlasmaComponents3.Label {
-                        visible: modelData.managed === false && modelData.klass !== "desktop"
-                        text: "unmanaged"
-                        color: Kirigami.Theme.negativeTextColor
-                    }
-                }
-            }
+    FoldLine {
+        visible: procSection.desktop.length > 0
+        text: (procSection.showDesktop ? "▾ " : "▸ ") + "Desktop: " + procSection.desktop.length
+              + " processes, " + procSection._gib(procSection.desktop) + " GiB"
+        onToggled: procSection.toggleDesktop = !procSection.toggleDesktop
+    }
+    Reveal {
+        open: procSection.showDesktop
+        spacing: 0
+        Repeater {
+            model: procSection.desktop
+            delegate: ProcRow {}
+        }
+    }
+
+    FoldLine {
+        visible: procSection.unmanaged.length > 0
+        text: (procSection.showUnmanaged ? "▾ " : "▸ ") + "Outside the queue: " + procSection.unmanaged.length
+              + " processes, " + procSection._gib(procSection.unmanaged) + " GiB"
+        color: Kirigami.Theme.neutralTextColor
+        onToggled: procSection.toggleUnmanaged = !procSection.toggleUnmanaged
+    }
+    Reveal {
+        open: procSection.showUnmanaged
+        spacing: 0
+        Repeater {
+            model: procSection.unmanaged
+            delegate: ProcRow {}
         }
     }
 }

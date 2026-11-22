@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import signal
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -18,6 +19,21 @@ CANCELLED = "cancelled"
 TERMINAL = frozenset({SUCCEEDED, FAILED, CANCELLED})
 ACTIVE = frozenset({STARTING, RUNNING, RECLAIMING})
 
+# Why a job ended (jobs.cause). Daemon-initiated kills (cancel, timeout) are
+# known exactly; everything else is read from the exit status.
+CAUSE_OK = "ok"
+CAUSE_EXIT = "exit"                # non-zero exit, no signal involved
+CAUSE_CANCELLED = "cancelled"      # error names who: "cancelled by <client>"
+CAUSE_TIMEOUT = "timeout"          # the daemon's own --timeout kill
+CAUSE_OOM = "oom"                  # SIGKILL while the cgroup's oom_kill counter rose
+CAUSE_SIGNAL = "signal"            # killed by a signal the daemon did not send
+CAUSE_DAEMON_RESTART = "daemon-restart"
+CAUSE_SPAWN_FAILED = "spawn-failed"
+CAUSE_DEPENDENCY = "dependency-failed"
+CAUSE_UNKNOWN = "unknown"          # re-attached job exited while the daemon was away
+
+ROOMS = ("gpu", "cpu")
+
 MAX_PRIORITY = 100
 MIN_PRIORITY = 0
 
@@ -28,6 +44,9 @@ class JobSpec:
 
     cmd: list[str] = field(default_factory=list)
     kind: str = "job"  # job | lease
+    room: str = "gpu"  # gpu | cpu: which budget admits it
+    cores: float | None = None  # cpu room: threads declared (and capped at)
+    mem_gb: float | None = None  # cpu room: RAM declared (and capped at)
     priority: int = 0
     estimated_vram_gb: float | None = None
     timeout_s: float | None = None
@@ -36,10 +55,14 @@ class JobSpec:
     client: str = "cli"
     preemptible: bool = False
     shared: bool = False  # may co-run with other shared jobs when declared VRAM fits
+    timed: bool = False  # host-timed gpu job: the cpu room admits nothing while it is active
     deadline: float | None = None
     after: str | None = None
     after_success: bool = False
     cois_task: str | None = None
+    override: str | None = None  # label; bypasses a GPU hold when set
+    label: str | None = None  # human title shown instead of the command
+    origin: dict[str, Any] = field(default_factory=dict)  # who launched it (origin.collect)
     # lease fields
     lease_holder: str | None = None
     target_service: str | None = None
@@ -54,6 +77,14 @@ class JobSpec:
 
     def validate(self) -> str | None:
         """Return an error string, or None when the spec is acceptable."""
+        if self.room not in ROOMS:
+            return f"unknown room: {self.room} (want {' or '.join(ROOMS)})"
+        if self.room == "cpu" and self.kind != "job":
+            return "the cpu room takes kind=job only"
+        for name in ("cores", "mem_gb"):
+            v = getattr(self, name)
+            if v is not None and v <= 0:
+                return f"{name} must be positive"
         if not MIN_PRIORITY <= self.priority <= MAX_PRIORITY:
             return f"priority out of range {MIN_PRIORITY}..{MAX_PRIORITY}"
         if self.kind == "job":
@@ -96,15 +127,49 @@ class Job:
     fingerprint: str | None = None
     peak_vram_gb: float | None = None
     wall_s: float | None = None
-
-    def effective_priority(self, now: float | None = None, boost: int = 0) -> int:
-        from gpuwaitingroom.scheduler import effective_priority
-
-        return effective_priority(self, now) + boost
+    cause: str | None = None
+    mean_busy_pct: float | None = None  # GPU busy % averaged over samples while running
+    idle_s: float | None = None         # seconds held with busy % under IDLE_BUSY_PCT
+    cpu_s: float | None = None          # CPU seconds used by the job's process group
+    peak_rss_gb: float | None = None    # largest resident set of the process group
+    energy_wh: float | None = None      # share of CPU package energy (RAPL x CPU share), approximate
+    lact_profile: str | None = None     # caps read back when the job started (telemetry.caps)
+    sclk_max_mhz: int | None = None
+    mclk_max_mhz: int | None = None
+    power_cap_w: float | None = None
 
     @property
-    def is_terminal(self) -> bool:
-        return self.state in TERMINAL
+    def end_cause(self) -> str | None:
+        """Recorded cause; rows finished before causes existed get one derived
+        from state, error and exit code."""
+        if self.cause or self.state not in TERMINAL:
+            return self.cause
+        err = self.error or ""
+        if self.state == CANCELLED:
+            return CAUSE_CANCELLED
+        if self.state == SUCCEEDED:
+            return CAUSE_OK
+        if err == "timeout":
+            return CAUSE_TIMEOUT
+        if err.startswith("daemon restart"):
+            return CAUSE_DAEMON_RESTART
+        if err.startswith("spawn failed") or err.startswith("cannot create run dir"):
+            return CAUSE_SPAWN_FAILED
+        if err == "dependency failed":
+            return CAUSE_DEPENDENCY
+        if self.exit_code is not None and signal_of(self.exit_code):
+            return CAUSE_SIGNAL
+        return CAUSE_EXIT
+
+
+def signal_of(exit_code: int) -> str | None:
+    """Signal name behind an exit status: -N from Popen (the leader was killed)
+    or 128+N from a shell whose child was. None for an ordinary exit."""
+    n = -exit_code if exit_code < 0 else exit_code - 128 if 128 < exit_code < 160 else 0
+    try:
+        return signal.Signals(n).name if n else None
+    except ValueError:
+        return None
 
 
 @dataclass

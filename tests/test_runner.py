@@ -37,7 +37,7 @@ class TestLaunch:
         assert data["sid"] == proc.pid  # process-group leader
         assert data["pid"] == proc.pid
         assert data["gpu_job"] == "jobabc123"
-        assert data["gfx"] == "11.0.0"
+        assert data["gfx"] == os.environ.get("HSA_OVERRIDE_GFX_VERSION")  # no longer forced (gfx1100 native)
         assert data["hip"] == "7"  # spec env beats DEFAULT_GPU_ENV
         assert data["custom"] == "from-spec"
 

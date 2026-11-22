@@ -18,19 +18,35 @@ import time
 from collections import deque
 from pathlib import Path
 
-from gpuwaitingroom import __version__, config, procs, runner, telemetry
+from gpuwaitingroom import __version__, alerts, config, cpu, origin, procs, progress, runner, telemetry
 from gpuwaitingroom.db import DB, acquire_daemon_lock, new_job_id
+from gpuwaitingroom import models
 from gpuwaitingroom.models import (CANCELLED, FAILED, RECLAIMING, RUNNING,
                                    STARTING, SUCCEEDED, TERMINAL, WAITING, Job,
-                                   JobSpec)
+                                   JobSpec, signal_of)
 from gpuwaitingroom.protocol import encode
-from gpuwaitingroom.scheduler import effective_priority, pick_next, transition
+from gpuwaitingroom.scheduler import effective_priority, pick_next, rank, small_bonus, transition
 
 log = logging.getLogger("gpuwaitd")
 
 
 class DaemonError(Exception):
     pass
+
+
+class BadRequest(Exception):
+    """Malformed request: answered with its message, not logged as a fault."""
+
+
+class UnknownJob(KeyError):
+    """A request named a job id the db does not have."""
+
+
+def _job_id(req: dict) -> str:
+    try:
+        return req["job_id"]
+    except KeyError:
+        raise BadRequest("job_id required") from None
 
 
 class Daemon:
@@ -40,7 +56,11 @@ class Daemon:
                  thermal_max_c: float | None = None, on_idle: str | None = None,
                  state_path: Path | None = None,
                  card_dir: str | None = None,
-                 sample_interval_s: float = config.SAMPLE_INTERVAL_S):
+                 sample_interval_s: float = config.SAMPLE_INTERVAL_S,
+                 idle_flag_s: float = config.IDLE_FLAG_MIN * 60,
+                 cpu_reserve_threads: float = config.CPU_RESERVE_THREADS,
+                 cpu_reserve_gb: float = config.CPU_RESERVE_GB,
+                 alert_cfg: dict | None = None, notify=None):
         self.db_path = Path(db_path or config.default_db())
         self.socket_path = Path(socket_path or config.default_socket())
         self.runs_dir = Path(runs_dir or config.default_runs_dir())
@@ -51,6 +71,7 @@ class Daemon:
         self.on_idle_cmd = on_idle
         self._card_dir_override = card_dir
         self.sample_interval_s = sample_interval_s
+        self.idle_flag_s = idle_flag_s
         self.db: DB | None = None
         self._lock_fd: int | None = None
         self._server = None
@@ -59,19 +80,30 @@ class Daemon:
         self._stopped = asyncio.Event()
         # job_id -> Popen for supervised jobs; absent => re-attached job
         self._procs: dict[str, object] = {}
+        # background kill tasks: held so the loop cannot garbage-collect them
+        self._tasks: set[asyncio.Task] = set()
         # job_id -> asyncio.Event set when the job reaches a terminal state
         self._terminal: dict[str, asyncio.Event] = {}
         # job_id -> monotonic start of the reclaim wait
         self._reclaim_since: dict[str, float] = {}
         self._reclaim_warned: set[str] = set()
+        # job_id -> monotonic time its leftover tagged processes got SIGTERM
+        self._stragglers_termed: dict[str, float] = {}
+        self._stragglers_killed: set[str] = set()
         # jobs whose exit status can never be known (daemon restarted)
         self._reattached: set[str] = set()
         # preempted job ids awaiting SIGCONT when the preemptor ends (phase 10a)
         self._preempted: list[str] = []
+        # wall time a preempted job was stopped at, and stopped seconds so far:
+        # stopped time does not count toward --timeout
+        self._paused_at: dict[str, float] = {}
+        self._paused_s: dict[str, float] = {}
         # waiting jobs notified as dependency-blocked (phase 10d)
         self._dep_notified: set[str] = set()
+        self._deferred: set[str] = set()  # waiting jobs held back by `gpu-wait defer` (memory only)
         # telemetry (Phase 2): sampler, ring, baseline, per-job peak tracking
         self._sampler: telemetry.Sampler | None = None
+        self._pdev: str | None = None  # PCI address of the sampled card
         self._telemetry_enabled = False
         self._ring: deque = deque(
             maxlen=max(1, int(config.RING_MINUTES * 60 / sample_interval_s)))
@@ -83,6 +115,11 @@ class Daemon:
         self._idle_since: float | None = None
         self._kfd_baseline: set[int] = set()
         self._peaks: dict[str, float] = {}
+        # job_id -> {"busy_sum", "n", "idle_s", "idle_since"} while running;
+        # in memory only, so a daemon restart restarts the count
+        self._usage: dict[str, dict] = {}
+        # job_id -> cgroup oom_kill counter at spawn (OOM cause detection)
+        self._oom_at_start: dict[str, int | None] = {}
         # job_id -> {"leftovers": [...], "vram_delta_gb": float} for the last
         # failed reclaim readiness check (feeds the enhanced timeout warning
         # and the `gpu` op's reclaim payload)
@@ -91,10 +128,36 @@ class Daemon:
         self._thermal_notified: set[str] = set()
         # waiting jobs already notified about a deadline escalation (one event)
         self._deadline_notified: set[str] = set()
+        self._wall_guess: dict[str, float | None] = {}  # job id -> predicted wall s (small-job bonus)
         # queue was idle and the on-idle hook already fired for this idle stretch
         self._idle_fired = False
         self.state_path: Path | None = state_path
         self._last_state_write = 0.0
+        # cpu room: sampler, latest sample, ring, per-job accounting
+        self.cpu_reserve_threads = cpu_reserve_threads
+        self.cpu_reserve_gb = cpu_reserve_gb
+        self._cpu: cpu.CpuSampler | None = None
+        self._cpu_latest: dict = {}
+        self._cpu_ring: deque = deque(
+            maxlen=max(1, int(config.RING_MINUTES * 60 / sample_interval_s)))
+        self._cpu_rows: list[dict] = []  # per-process rows of the last sample
+        self._cpu_last_sample: float | None = None
+        # job_id -> {"cpu_s", "peak_rss", "energy_j", "cores_now"} while running, any room
+        self._cpu_usage: dict[str, dict] = {}
+        # waiting jobs already told why they wait (one event per reason), either room
+        self._cpu_notified: dict[str, str] = {}
+        # job_id -> PSS bytes of its processes, refreshed every PSS_INTERVAL_S off the tick
+        self._pss: dict[str, int] = {}
+        self._pss_last: float | None = None
+        self._pss_busy = False
+        # forgotten-job and RAM alerts (alerts.py): thresholds, de-duplication, owner checks
+        self.alert_cfg = alert_cfg if alert_cfg is not None else alerts.load()
+        self._alerter = alerts.Alerter(notify or alerts.notify_send, enabled=self.alert_cfg["notify"],
+                                       log_path=self.db_path.parent / "alerts.log")
+        self._alert_last: float | None = None
+        self._owner_last: float | None = None
+        self._owner_gone: dict[str, str | None] = {}
+        self._orphan_last: float | None = None
 
     # ------------------------------------------------------------------ ops
 
@@ -115,12 +178,20 @@ class Daemon:
                 await self._respond(writer, self.op_list(req))
             elif op == "cancel":
                 await self._respond(writer, await self.op_cancel(req))
+            elif op in ("defer", "resume"):
+                await self._respond(writer, self.op_defer(req, op == "defer"))
             elif op == "wait":
                 await self._respond(writer, await self.op_wait(req))
             elif op == "logs":
                 return await self.op_logs(writer, req)
             elif op == "gpu":
                 await self._respond(writer, self.op_gpu(req))
+            elif op == "cpu":
+                await self._respond(writer, self.op_cpu(req))
+            elif op == "hold":
+                await self._respond(writer, self.op_hold(req))
+            elif op == "release":
+                await self._respond(writer, self.op_release(req))
             elif op == "predict":
                 await self._respond(writer, self.op_predict(req))
             elif op == "stats":
@@ -129,15 +200,21 @@ class Daemon:
                 await self._respond(writer, {"ok": True, "version": __version__})
             else:
                 await self._respond(writer, {"ok": False, "error": f"unknown op: {op}"})
-        except KeyError:
+        except ConnectionError:
+            # the client went away mid-reply (Ctrl+C on `gpu-wait run`): not an error
+            log.debug("client disconnected during op %s", op)
+            return False
+        except UnknownJob:
             await self._respond(writer, {"ok": False, "error": "unknown job_id"})
+        except BadRequest as exc:
+            await self._respond(writer, {"ok": False, "error": str(exc)})
         except Exception as exc:  # never kill the server on a bad request
             log.exception("op %s failed", op)
             try:
                 await self._respond(writer, {"ok": False,
                                              "error": f"{type(exc).__name__}: {exc}"})
-            except Exception:
-                pass
+            except ConnectionError:
+                return False
         return True
 
     async def _respond(self, writer, resp: dict):
@@ -152,6 +229,21 @@ class Daemon:
         err = spec.validate()
         if err:
             return {"ok": False, "error": err}
+        hold = self.db.get_hold(spec.room)
+        if hold and not spec.override:
+            return {"ok": False,
+                    "error": f"{spec.room.upper()} held: {hold['reason']} "
+                             f"(use --override LABEL to run anyway)"}
+        if spec.room == "cpu":
+            cores, mem = self._cpu_declared(spec)
+            b_cores, b_mem = self._cpu_budget()
+            if cores > b_cores or mem > b_mem:
+                return {"ok": False,
+                        "error": f"declares {cores:g} threads / {mem:g} GB; the cpu room "
+                                 f"holds at most {b_cores:g} threads / {b_mem:g} GB"}
+        elif spec.mem_gb is not None and spec.mem_gb > self._cpu_budget()[1]:
+            return {"ok": False, "error": f"declares {spec.mem_gb:g} GB RAM; at most "
+                                          f"{self._cpu_budget()[1]:g} GB (RAM minus the desktop reserve)"}
         if spec.after and self.db.get_job(spec.after) is None:
             return {"ok": False, "error": f"after job {spec.after} does not exist"}
         job = Job(id=new_job_id(), kind=spec.kind, state=WAITING,
@@ -184,43 +276,120 @@ class Daemon:
             "preemptible": job.spec.preemptible,
             "shared": job.spec.shared,
             "after": job.spec.after,
+            "override": job.spec.override,
             "client": job.spec.client,
             "lease_holder": job.spec.lease_holder,
             "cmd": " ".join(job.spec.cmd) if job.kind == "job" else None,
+            "cwd": job.spec.cwd,
+            "room": job.spec.room,
+            "cores": job.spec.cores,
+            "mem_gb": job.spec.mem_gb,
+            "cpu": self._cpu_payload(job),
+            **_describe(job),
             "peak_vram_gb": job.peak_vram_gb,
             "wall_s": job.wall_s,
+            "cause": job.end_cause,
+            "caps": {k: getattr(job, k) for k in telemetry.CAP_KEYS},
+            "progress": self._progress(job, now),
+            **self._usage_payload(job),
         }
 
+    def _progress(self, job: Job, now: float) -> dict | None:
+        if job.state != RUNNING or job.kind != "job" or not job.started_at:
+            return None
+        fp = job.fingerprint or telemetry.fingerprint_of(job.spec.cmd)
+        return progress.estimate(job.run_dir, now - job.started_at, now,
+                                 telemetry.predict_wall(self.db, fp), job.spec.timeout_s)
+
+    def _usage_payload(self, job: Job) -> dict:
+        """Busy/idle figures: live accumulators while running, stored columns after."""
+        u = self._usage.get(job.id)
+        if u is None:
+            return {"mean_busy_pct": job.mean_busy_pct, "idle_s": job.idle_s,
+                    "idle_streak_s": None, "idle_flag": False}
+        streak = time.monotonic() - u["idle_since"] if u["idle_since"] is not None else 0.0
+        return {"mean_busy_pct": round(u["busy_sum"] / u["n"], 1) if u["n"] else None,
+                "idle_s": round(u["idle_s"], 1), "idle_streak_s": round(streak, 1),
+                "idle_flag": streak >= self.idle_flag_s}
+
+    def _cpu_payload(self, job: Job) -> dict:
+        """CPU seconds, peak RSS and energy: live while running, stored after."""
+        u = self._cpu_usage.get(job.id)
+        if u is None:
+            return {"cpu_s": job.cpu_s, "peak_rss_gb": job.peak_rss_gb,
+                    "energy_wh": job.energy_wh, "cores_now": None, "rss_gb": None, "pss_gb": None}
+        pss = self._pss.get(job.id)
+        return {"cpu_s": round(u["cpu_s"], 1), "peak_rss_gb": round(u["peak_rss"] / 1024**3, 3),
+                "energy_wh": round(u["energy_j"] / 3600, 3), "cores_now": u.get("cores_now"),
+                "rss_gb": round(u.get("rss_now", 0) / 1024**3, 3),
+                "pss_gb": round(pss / 1024**3, 3) if pss is not None else None}
+
     def op_status(self, req: dict) -> dict:
-        job = self.db.get_job(req["job_id"])
+        job = self.db.get_job(_job_id(req))
         if job is None:
-            raise KeyError(req["job_id"])
+            raise UnknownJob(req["job_id"])
         events = [{"id": e.id, "ts": e.ts, "state": e.state, "msg": e.msg}
                   for e in self.db.events(job.id, limit=5)]
-        return {"ok": True, "job": self._payload(job), "events": events}
+        return {"ok": True, "job": self._payload(job), "events": events,
+                "hold": self._hold_payload(job.spec.room)}
 
     def op_list(self, req: dict) -> dict:
-        state = req.get("state")
-        all_jobs = self.db.list_jobs()
-        jobs = [j for j in all_jobs if state is None or j.state == state]
-        now = time.time()
+        state, room = req.get("state"), req.get("room")
+        # a filtered list reads only its state's rows: agents poll `--state
+        # running`, and the full history is thousands of rows to parse for none
         waiting = self.db.list_jobs(state=WAITING)
-        order = {j.id: i for i, j in enumerate(_pick_order(waiting, now))}
+        jobs = waiting if state == WAITING else self.db.list_jobs(state=state)
+        jobs = [j for j in jobs if room is None or j.spec.room == room]
+        now = time.time()
+        order = {}
+        for r in models.ROOMS:  # queue positions count within a room
+            order.update({j.id: i for i, j in enumerate(_pick_order([j for j in waiting if j.spec.room == r], now))})
         rows = []
         for j in jobs:
             p = self._payload(j, now)
             p["queue_position"] = order.get(j.id)
             rows.append(p)
-        return {"ok": True, "jobs": rows,
-                "queue_depth": len([j for j in all_jobs if j.state == WAITING])}
+        return {"ok": True, "jobs": rows, "memory": self._memory_payload(),
+                "queue_depth": len([j for j in waiting if room is None or j.spec.room == room]),
+                "hold": self._hold_payload(room or "gpu"),
+                "caps": self._sampler.caps() if self._sampler is not None and room != "cpu" else None}
+
+    def op_hold(self, req: dict) -> dict:
+        reason = req.get("reason")
+        if not reason:
+            return {"ok": False, "error": "reason required"}
+        rooms = _rooms(req)
+        for room in rooms:
+            h = self.db.set_hold(reason, room)
+            log.info("%s held: %s", room, reason)
+        return {"ok": True, "reason": h["reason"], "held_at": h["held_at"], "rooms": list(rooms)}
+
+    def op_release(self, req: dict) -> dict:
+        released = {}
+        for room in _rooms(req):
+            h = self.db.get_hold(room)
+            self.db.clear_hold(room)
+            if h is not None:
+                released[room] = h["reason"]
+                log.info("%s hold released: %s", room, h["reason"])
+        return {"ok": True, "was_held": bool(released),
+                "reason": next(iter(released.values()), None), "rooms": list(released)}
+
+    def _hold_payload(self, room: str = "gpu") -> dict:
+        h = self.db.get_hold(room)
+        return {"active": h is not None,
+                "reason": h["reason"] if h else None,
+                "held_at": h["held_at"] if h else None}
 
     def op_stats(self, req: dict) -> dict:
         """Aggregate terminal jobs: totals, queue wait, and per-fingerprint rows."""
         days = req.get("days")
         since = time.time() - float(7 if days is None else days) * 86400
         limit = int(req.get("limit") if req.get("limit") is not None else 20)
+        room = req.get("room")
         jobs = [j for j in self.db.list_jobs()
-                if j.state in TERMINAL and j.ended_at and j.ended_at >= since]
+                if j.state in TERMINAL and j.ended_at and j.ended_at >= since
+                and (room is None or j.spec.room == room)]
         by_fp: dict[str, list] = {}
         for j in jobs:
             by_fp.setdefault(j.fingerprint or "-", []).append(j)
@@ -235,6 +404,8 @@ class Daemon:
             rows.append({
                 "fingerprint": fp,
                 "cmd": " ".join(js[0].spec.cmd)[:200] if js[0].kind == "job" else None,
+                "title": _describe(js[0])["title"],
+                "repo": js[0].spec.origin.get("repo"),
                 "client": js[0].spec.client,
                 "runs": len(js),
                 "succeeded": len(ok),
@@ -247,6 +418,14 @@ class Daemon:
                                             for j in js if j.started_at]),
             })
         rows.sort(key=lambda r: r["total_wall_s"], reverse=True)
+        causes: dict[str, dict] = {}
+        for j in jobs:
+            c = causes.setdefault(j.end_cause, {"jobs": 0, "gpu_s": 0.0})
+            c["jobs"] += 1
+            c["gpu_s"] += j.wall_s or 0
+        lost = [j for j in jobs if j.state in (FAILED, CANCELLED)]
+        lost.sort(key=lambda j: j.ended_at, reverse=True)
+        recent_lost = int(req.get("recent_lost") if req.get("recent_lost") is not None else 5)
         return {
             "ok": True, "days": (time.time() - since) / 86400,
             "jobs": len(jobs),
@@ -254,6 +433,13 @@ class Daemon:
             "failed": sum(j.state == FAILED for j in jobs),
             "cancelled": sum(j.state == CANCELLED for j in jobs),
             "busy_s": sum(j.wall_s or 0 for j in jobs),
+            "lost_s": sum(j.wall_s or 0 for j in lost),
+            "causes": causes,
+            "recent_lost": [{"id": j.id, "state": j.state, "cause": j.end_cause,
+                             "error": j.error, "exit_code": j.exit_code,
+                             "wall_s": j.wall_s, "ended_at": j.ended_at,
+                             "cmd": " ".join(j.spec.cmd)[:200] if j.kind == "job" else None}
+                            for j in lost[:recent_lost]],
             "median_queue_wait_s": med([j.started_at - j.submitted_at
                                         for j in jobs if j.started_at]),
             "rows": rows[:limit],
@@ -263,7 +449,7 @@ class Daemon:
         sample = self._latest_sample or {}
         temp_milli = sample.get("temp_milli")
         power = sample.get("power_watts")
-        reclaiming = [j for j in self.db.active_jobs() if j.state == RECLAIMING]
+        reclaiming = [j for j in self._active("gpu") if j.state == RECLAIMING]
         rjob = reclaiming[0] if reclaiming else None
         info = self._reclaim_info.get(rjob.id, {}) if rjob else {}
         reclaim = {
@@ -280,15 +466,42 @@ class Daemon:
             "vram_total": sample.get("vram_total"),
             "busy_percent": sample.get("busy_percent"),
             "temp_c": round(temp_milli / 1000, 1) if temp_milli is not None else None,
+            "junction_c": (round(sample["junction_milli"] / 1000, 1) if sample.get("junction_milli") is not None
+                           else None),
+            "mem_temp_c": (round(sample["mem_temp_milli"] / 1000, 1) if sample.get("mem_temp_milli") is not None
+                           else None),
             "power_w": round(power, 1) if power is not None else None,
             "baseline_bytes": self._baseline_bytes,
             "ring": list(self._ring),
             "reclaim": reclaim,
+            "hold": self._hold_payload(),
             "thermal_hold": self._thermal_hold_active(),
             "budget_bytes": self._budget_bytes(),
-            "declared_bytes": sum(self._declared_bytes(j) for j in self.db.active_jobs()
+            "declared_bytes": sum(self._declared_bytes(j) for j in self._active("gpu")
                                   if j.state == RUNNING),
+            "caps": self._sampler.caps() if self._sampler is not None else None,
+            "memory": self._memory_payload(),
+            "alerts": self._alerter.payload(),
         }
+
+    def _memory_payload(self) -> dict:
+        """VRAM and system RAM side by side: what `list`, `gpu` and the widget show."""
+        s, g = self._cpu_latest, self._latest_sample or {}
+        free = self._ram_free_bytes()
+        return {"vram_used": g.get("vram_used"), "vram_total": g.get("vram_total"),
+                "mem_total": s.get("mem_total"), "mem_available": s.get("mem_available"),
+                "swap_total": s.get("swap_total"), "swap_used": s.get("swap_used"),
+                "psi_some": s.get("psi_some"), "psi_full": s.get("psi_full"),
+                "ram_free_gb": round(free / 1024**3, 1) if free is not None else None}
+
+    def op_cpu(self, req: dict) -> dict:
+        b_cores, b_mem = self._cpu_budget()
+        running = [j for j in self._active("cpu") if j.state == RUNNING]
+        return {"ok": True, "ts": time.time(), **self._cpu_latest, "ring": list(self._cpu_ring),
+                "budget_cores": b_cores, "budget_mem_gb": b_mem,
+                "declared_cores": sum(self._cpu_declared(j.spec)[0] for j in running),
+                "declared_mem_gb": sum(self._cpu_declared(j.spec)[1] for j in running),
+                "hold": self._hold_payload("cpu"), "igpu": cpu.igpu()}
 
     def op_predict(self, req: dict) -> dict:
         """Dry-run admission estimate; inserts no job row."""
@@ -304,14 +517,14 @@ class Daemon:
         predicted_vram = spec.estimated_vram_gb
         if predicted_vram is None and fp:
             predicted_vram, _ = telemetry.predict_peak(self.db, fp)
-        waiting = self.db.list_jobs(state=WAITING)
+        waiting = [j for j in self.db.list_jobs(state=WAITING) if j.spec.room == spec.room]
         ahead = [j for j in _pick_order(waiting, now)
                  if effective_priority(j, now) >= spec.priority]
         wait_s = 0.0
         for j in ahead:
             jfp = telemetry.fingerprint_of(j.spec.cmd) if j.spec.cmd else ""
             wait_s += (telemetry.predict_wall(self.db, jfp) if jfp else None) or 0.0
-        running = [j for j in self.db.active_jobs() if j.state == RUNNING]
+        running = [j for j in self._active(spec.room) if j.state == RUNNING]
         if running:
             rj = running[0]
             rfp = telemetry.fingerprint_of(rj.spec.cmd) if rj.spec.cmd else ""
@@ -325,34 +538,53 @@ class Daemon:
             "predicted_vram_gb": predicted_vram,
         }
 
-    async def op_cancel(self, req: dict) -> dict:
-        job = self.db.get_job(req["job_id"])
+    def op_defer(self, req: dict, on: bool) -> dict:
+        """Hold one waiting job back from admission (defer) or let it compete again (resume)."""
+        job = self.db.get_job(_job_id(req))
         if job is None:
-            raise KeyError(req["job_id"])
+            raise UnknownJob(req["job_id"])
+        if job.state != WAITING:
+            return {"ok": False, "error": f"job {job.id} is {job.state}, only a waiting job can be deferred"}
+        who = req.get("client") or "api"
+        if on:
+            self._deferred.add(job.id)
+        else:
+            self._deferred.discard(job.id)
+        self.db.add_event(job.id, WAITING, f"{'deferred' if on else 'resumed'} by {who}")
+        return {"ok": True, "job_id": job.id, "deferred": on}
+
+    async def op_cancel(self, req: dict) -> dict:
+        job = self.db.get_job(_job_id(req))
+        if job is None:
+            raise UnknownJob(req["job_id"])
+        who = f"cancelled by {req.get('client') or 'api'}"
         if job.state == WAITING:
-            transition(self.db, job.id, CANCELLED, msg="cancelled by user")
+            transition(self.db, job.id, CANCELLED, msg=who, ended_at=time.time(),
+                       cause=models.CAUSE_CANCELLED, error=who)
             return {"ok": True, "job_id": job.id, "state": CANCELLED}
         if job.state in (STARTING, RUNNING, RECLAIMING):
             if job.state == RECLAIMING:
                 if job.end_state is None:
-                    self.db.update_job(job.id, end_state=CANCELLED)
-                    self.db.add_event(job.id, CANCELLED, "cancel during reclaim")
+                    self.db.update_job(job.id, end_state=CANCELLED,
+                                       cause=models.CAUSE_CANCELLED, error=who)
+                    self.db.add_event(job.id, CANCELLED, f"{who} during reclaim")
                 return {"ok": True, "job_id": job.id, "state": "cancelling"}
             # mark the outcome first: the supervisor honours end_state on exit
-            self.db.update_job(job.id, end_state=CANCELLED)
-            self.db.add_event(job.id, CANCELLED, "cancel requested by user")
+            self.db.update_job(job.id, end_state=CANCELLED,
+                               cause=models.CAUSE_CANCELLED, error=who)
+            self.db.add_event(job.id, CANCELLED, who)
             await self._kill(job)
             return {"ok": True, "job_id": job.id, "state": "cancelling"}
         return {"ok": True, "job_id": job.id, "state": job.state,
                 "already_terminal": True}
 
     async def op_wait(self, req: dict) -> dict:
-        job_id = req["job_id"]
+        job_id = _job_id(req)
         timeout = req.get("timeout")
         ev = self._ensure_terminal(job_id)
         job = self.db.get_job(job_id)
         if job is None:
-            raise KeyError(job_id)
+            raise UnknownJob(job_id)
         if job.state not in TERMINAL:
             try:
                 await asyncio.wait_for(ev.wait(), timeout)
@@ -365,7 +597,7 @@ class Daemon:
         return result
 
     async def op_logs(self, writer, req: dict) -> bool:
-        job_id = req["job_id"]
+        job_id = _job_id(req)
         job = self.db.get_job(job_id)
         if job is None or not job.run_dir:
             await self._respond(writer, {"ok": False, "error": "no log output yet"})
@@ -390,6 +622,8 @@ class Daemon:
             start_at_end = bool(req.get("since_end"))
             offsets = {name: (_size(base / name) if start_at_end else 0)
                        for name in ("stdout.log", "stderr.log")}
+            # a client whose stream broke resumes where it was (each chunk names its stream and end offset)
+            offsets.update({k: int(v) for k, v in (req.get("offsets") or {}).items() if k in offsets})
             while True:
                 for name in ("stdout.log", "stderr.log"):
                     path = base / name
@@ -400,7 +634,7 @@ class Daemon:
                             data = f.read()
                         offsets[name] = size
                         if data:
-                            writer.write(encode({"ok": True,
+                            writer.write(encode({"ok": True, "stream": name, "end": size,
                                                  "text": data.decode(errors="replace")}))
                 fresh = self.db.get_job(job_id)
                 done = fresh is not None and fresh.state in TERMINAL
@@ -427,7 +661,9 @@ class Daemon:
                     else telemetry.detect_card_dir())
         self._sampler = telemetry.Sampler(card_dir)
         self._telemetry_enabled = not self._sampler.disabled
+        self._pdev = telemetry.pci_address(card_dir)
         self._kfd_baseline = telemetry.kfd_holder_pids()
+        self._cpu = cpu.CpuSampler()
         self._recover()
         if self.socket_path.exists():
             self.socket_path.unlink()  # we hold the lock: any socket is stale
@@ -491,13 +727,13 @@ class Daemon:
                 keep = await self.handle_line(writer, line)
                 if not keep:
                     break
-        except (ConnectionResetError, asyncio.IncompleteReadError):
+        except (ConnectionError, asyncio.IncompleteReadError):
             pass
         finally:
+            writer.close()
             try:
-                writer.close()
                 await writer.wait_closed()
-            except Exception:
+            except ConnectionError:
                 pass
 
     async def _tick_loop(self):
@@ -513,6 +749,7 @@ class Daemon:
     def _tick(self):
         now = time.time()
         self._maybe_sample()
+        self._maybe_sample_cpu()
         for job in self.db.active_jobs():
             if job.state == RUNNING and job.kind == "job":
                 self._supervise(job, now)
@@ -543,31 +780,72 @@ class Daemon:
         self._check_timeout(job, now)
 
     def _supervise_lease(self, job: Job, now: float):
-        """Slot accounting for leases; heartbeat enforcement arrives Phase 3."""
+        """Slot accounting for leases; heartbeat enforcement arrives Phase 3.
+
+        A lease has no process to exit, so once cancel or timeout has set its
+        end state it leaves `running` here (it used to hold the slot forever)."""
+        if job.end_state is not None:
+            self._to_reclaim(job, f"lease ended ({job.end_state})")
+            return
         self._check_timeout(job, now)
 
     def _check_timeout(self, job: Job, now: float):
         if job.end_state is None and job.spec.timeout_s and job.started_at:
-            if now >= job.started_at + job.spec.timeout_s:
-                self.db.update_job(job.id, end_state=FAILED, error="timeout")
+            if now >= job.started_at + job.spec.timeout_s + self._paused(job.id, now):
+                self.db.update_job(job.id, end_state=FAILED, error="timeout",
+                                   cause=models.CAUSE_TIMEOUT)
                 self.db.add_event(job.id, FAILED,
                                   f"timeout after {job.spec.timeout_s}s; killing tree")
-                asyncio.create_task(self._kill(job))
+                self._spawn_task(self._kill(job), f"timeout kill of {job.id}")
+
+    def _spawn_task(self, coro, what: str):
+        """create_task that keeps a reference and logs a failure instead of
+        leaving it as 'Task exception was never retrieved' at shutdown."""
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+
+        def done(t: asyncio.Task):
+            self._tasks.discard(t)
+            if not t.cancelled() and t.exception() is not None:
+                log.error("%s failed", what, exc_info=t.exception())
+        task.add_done_callback(done)
 
     def _on_exit(self, job: Job, exit_code: int | None):
+        oom_before = self._oom_at_start.pop(job.id, None)
+        # read (and reset) the capped scope of a scoped job once, whatever the outcome
+        scope = runner.scope_result(job.id) if runner.scoped(job.spec) and exit_code is not None else None
         if job.end_state is None:
             if exit_code == 0:
-                self.db.update_job(job.id, end_state=SUCCEEDED, exit_code=0)
+                self.db.update_job(job.id, end_state=SUCCEEDED, exit_code=0,
+                                   cause=models.CAUSE_OK)
             elif exit_code is not None:
+                cause, error = self._exit_cause(job, exit_code, oom_before, scope)
                 self.db.update_job(job.id, end_state=FAILED, exit_code=exit_code,
-                                   error=f"exit code {exit_code}")
+                                   error=error, cause=cause)
             else:
                 # Re-attached job vanished while we were away: status unknowable.
                 # Favour success (the job ran its course); the event notes it.
-                self.db.update_job(job.id, end_state=SUCCEEDED)
+                self.db.update_job(job.id, end_state=SUCCEEDED,
+                                   cause=models.CAUSE_UNKNOWN)
         msg = f"process exited (code {exit_code})" if exit_code is not None \
             else "process gone; re-attached supervision ended"
         self._to_reclaim(job, msg)
+
+    @staticmethod
+    def _exit_cause(job: Job, exit_code: int, oom_before: int | None,
+                    scope: str | None = None) -> tuple[str, str]:
+        """Classify a non-zero exit the daemon did not cause (no cancel/timeout)."""
+        if scope == "oom-kill":  # something in the job's scope hit its --mem cap
+            return models.CAUSE_OOM, (f"exit code {exit_code}: over --mem "
+                                      f"{job.spec.mem_gb or config.DEFAULT_CPU_MEM_GB:g} GB, OOM killed")
+        sig = signal_of(exit_code)
+        if sig is None:
+            return models.CAUSE_EXIT, f"exit code {exit_code}"
+        if job.spec.room == "gpu" and sig == "SIGKILL" and oom_before is not None:
+            after = runner.oom_kill_count()
+            if after is not None and after > oom_before:
+                return models.CAUSE_OOM, f"exit code {exit_code}: OOM killed"
+        return models.CAUSE_SIGNAL, f"exit code {exit_code}: {sig}, not sent by the daemon"
 
     def _to_reclaim(self, job: Job, msg: str):
         if job.state != RUNNING:
@@ -577,12 +855,41 @@ class Daemon:
         self._reclaim_since[job.id] = time.monotonic()
         transition(self.db, job.id, RECLAIMING, msg=msg)
 
+    def _kill_stragglers(self, job: Job) -> bool:
+        """SIGTERM what the job left behind (anything still tagged with its id,
+        e.g. a server it started under setsid), SIGKILL after a grace. True
+        while reclaim should wait for them; after the SIGKILL it returns False
+        and the normal reclaim (VRAM check, timeout) takes over, so a process
+        stuck in the kernel cannot hold the queue forever."""
+        first = self._stragglers_termed.get(job.id)
+        if first is None:
+            pids = procs.signal_job(job.id, signal.SIGTERM)
+            if not pids:
+                return False
+            self._stragglers_termed[job.id] = time.monotonic()
+            self.db.add_event(job.id, RECLAIMING, f"SIGTERM to {len(pids)} process(es) the job left running: {pids}")
+            return True
+        if time.monotonic() - first < config.STRAGGLER_GRACE_S:
+            return bool(procs.job_pids(job.id))
+        if job.id not in self._stragglers_killed:
+            self._stragglers_killed.add(job.id)
+            pids = procs.signal_job(job.id, signal.SIGKILL)
+            if pids:
+                self.db.add_event(job.id, RECLAIMING, f"SIGKILL to {len(pids)} process(es) still alive after SIGTERM: {pids}")
+        return False
+
     def _step_reclaim(self, job: Job):
-        if any(a.state == RUNNING for a in self.db.active_jobs()):
+        if self._kill_stragglers(job):
+            return  # wait for them to exit before judging VRAM or finalizing
+        if job.spec.room == "cpu" and job.end_state is not None:
+            self._finalize(job)  # no VRAM to wait for
+            return
+        if any(a.state == RUNNING for a in self._active(job.spec.room)):
             self._finalize(job)  # others still hold the card; nothing to compare
             return
         if job.end_state is None:
-            self._force_terminal(job, FAILED, "daemon restart during reclaim")
+            self._force_terminal(job, FAILED, "daemon restart during reclaim",
+                                 models.CAUSE_DAEMON_RESTART)
             return
         elapsed = time.monotonic() - self._reclaim_since.get(job.id, time.monotonic())
         if self._reclaim_ready(job):
@@ -618,9 +925,16 @@ class Daemon:
         used = sample.get("vram_used")
         if used is None:
             return
-        self._ring.append({"ts": time.time(), "used": used})
+        temp_milli, power = sample.get("temp_milli"), sample.get("power_watts")
+        self._ring.append({"ts": time.time(), "used": used, "busy": sample.get("busy_percent"),
+                           "temp_c": round(temp_milli / 1000, 1) if temp_milli is not None else None,
+            "junction_c": (round(sample["junction_milli"] / 1000, 1) if sample.get("junction_milli") is not None
+                           else None),
+            "mem_temp_c": (round(sample["mem_temp_milli"] / 1000, 1) if sample.get("mem_temp_milli") is not None
+                           else None),
+                           "power_w": round(power, 1) if power is not None else None})
 
-        active = bool(self.db.active_jobs())
+        active = bool(self._active("gpu"))
         if (self._idle_since is not None and self._baseline_bytes is not None
                 and not self._collecting_baseline
                 and mono - self._idle_since >= config.IDLE_REMEASURE_S):
@@ -636,10 +950,31 @@ class Daemon:
                 self._baseline_samples = []
 
         baseline = self._baseline_bytes if self._baseline_bytes is not None else used
-        for job in self.db.active_jobs():
-            if job.state == RUNNING and job.kind == "job":
+        busy = sample.get("busy_percent")
+        for job in self._active("gpu"):
+            if job.state != RUNNING:
+                continue
+            if job.kind == "job":
                 delta = max(0, used - baseline)
                 self._peaks[job.id] = max(self._peaks.get(job.id, 0), delta)
+            if busy is not None:
+                self._account_busy(job.id, busy, mono)
+
+    def _account_busy(self, job_id: str, busy: int, mono: float):
+        """Per running job: busy % sum and time held below IDLE_BUSY_PCT.
+        Concurrent shared jobs each see the whole card's busy %."""
+        u = self._usage.setdefault(job_id, {"busy_sum": 0.0, "n": 0, "idle_s": 0.0,
+                                            "idle_since": None, "last": None})
+        u["busy_sum"] += busy
+        u["n"] += 1
+        idle = busy < config.IDLE_BUSY_PCT
+        if idle and u["last"] is not None:
+            u["idle_s"] += mono - u["last"]
+        if not idle:
+            u["idle_since"] = None
+        elif u["idle_since"] is None:
+            u["idle_since"] = mono
+        u["last"] = mono
 
     def _thermal_hold_active(self) -> bool:
         if not self._telemetry_enabled or not self._latest_sample:
@@ -679,6 +1014,16 @@ class Daemon:
         if job.id in self._peaks:
             peak_gb = round(self._peaks.pop(job.id) / 1024**3, 3)
             self.db.update_job(job.id, peak_vram_gb=peak_gb)
+        cu = self._cpu_usage.pop(job.id, None)
+        if cu is not None:
+            self.db.update_job(job.id, cpu_s=round(cu["cpu_s"], 1),
+                               peak_rss_gb=round(cu["peak_rss"] / 1024**3, 3),
+                               energy_wh=round(cu["energy_j"] / 3600, 3))
+        self._cpu_notified.pop(job.id, None)
+        usage = self._usage.pop(job.id, None)
+        if usage is not None and usage["n"]:
+            self.db.update_job(job.id, mean_busy_pct=round(usage["busy_sum"] / usage["n"], 1),
+                               idle_s=round(usage["idle_s"], 1))
         self.db.update_job(job.id, state=end, ended_at=now, wall_s=wall)
         self._reclaim_since.pop(job.id, None)
         self._reclaim_warned.discard(job.id)
@@ -694,15 +1039,25 @@ class Daemon:
     # ---- admission
 
     def _admit(self, now: float):
-        active = self.db.active_jobs()
-        waiting = self.db.list_jobs(state=WAITING)
-        waiting = [j for j in waiting if not self._dep_blocked(j)]
+        self._admit_gpu(now)
+        self._admit_cpu(now)
+
+    def _active(self, room: str) -> list[Job]:
+        return [j for j in self.db.active_jobs() if j.spec.room == room]
+
+    def _waiting(self, room: str) -> list[Job]:
+        return [j for j in self.db.list_jobs(state=WAITING)
+                if j.spec.room == room and j.id not in self._deferred and not self._dep_blocked(j)]
+
+    def _admit_gpu(self, now: float):
+        active = self._active("gpu")
+        waiting = self._waiting("gpu")
         boosts = self._boosts(now)
         if active:
             if self._try_preempt(active, waiting, now, boosts):
                 return
-            job = pick_next(waiting, now, boosts)
-            if job is None or not self._fits_alongside(job, active):
+            job = self._backfill(waiting, active, now, boosts)
+            if job is None:
                 return
         else:
             job = pick_next(waiting, now, boosts)
@@ -718,6 +1073,8 @@ class Daemon:
                 self.db.add_event(job.id, WAITING, f"thermal hold: {temp_c}C")
             return
         self._thermal_notified.discard(job.id)
+        if job.spec.mem_gb is not None and self._ram_wait(job):
+            return
         if self._idle_since is not None and self.on_idle_cmd:
             subprocess.Popen(self.on_idle_cmd, shell=True, start_new_session=True)
             log.info("on-idle refill hook fired: %s", self.on_idle_cmd)
@@ -725,7 +1082,201 @@ class Daemon:
         self._idle_fired = False
         self._start_job(job)
 
+    # ---- cpu room: declared threads and RAM against a budget
+
+    def _cpu_declared(self, spec: JobSpec) -> tuple[float, float]:
+        return (spec.cores or config.DEFAULT_CPU_CORES, spec.mem_gb or config.DEFAULT_CPU_MEM_GB)
+
+    def _cpu_budget(self) -> tuple[float, float]:
+        ncpu = self._cpu.ncpu if self._cpu else (os.cpu_count() or 1)
+        total = (self._cpu_latest.get("mem_total") or 0) / 1024**3
+        if not total:
+            total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1024**3
+        return (max(1.0, ncpu - self.cpu_reserve_threads),
+                max(1.0, round(total - self.cpu_reserve_gb, 1)))
+
+    def _admit_cpu(self, now: float):
+        """Head of line only: a big job is never starved by smaller ones behind it."""
+        job = pick_next(self._waiting("cpu"), now, self._boosts(now))
+        if job is None:
+            return
+        cores, mem = self._cpu_declared(job.spec)
+        running = self._active("cpu")
+        used_cores = sum(self._cpu_declared(j.spec)[0] for j in running)
+        used_mem = sum(self._cpu_declared(j.spec)[1] for j in running)
+        b_cores, b_mem = self._cpu_budget()
+        why = None
+        timed = [j for j in self._active("gpu") if j.spec.timed]
+        if timed:
+            why = f"waiting for timed gpu job: {timed[0].id}"
+        elif used_cores + cores > b_cores:
+            why = f"waiting for threads: {used_cores:g} of {b_cores:g} declared"
+        elif used_mem + mem > b_mem:
+            why = f"waiting for RAM: {used_mem:g} of {b_mem:g} GB declared"
+        if why:
+            self._tell_waiting(job, why)
+            return
+        if self._ram_wait(job):
+            return
+        self._cpu_notified.pop(job.id, None)
+        self._start_job(job)
+
+    def _tell_waiting(self, job: Job, why: str):
+        """One WAITING event per reason kind (text before the colon)."""
+        kind = why.split(":")[0]
+        if self._cpu_notified.get(job.id) != kind:
+            self._cpu_notified[job.id] = kind
+            self.db.add_event(job.id, WAITING, why)
+
+    def _declared_ram(self, job: Job) -> float | None:
+        """GB of RAM a job declared: --mem, the cpu room's default, None for an undeclared gpu job."""
+        return self._cpu_declared(job.spec)[1] if job.spec.room == "cpu" else job.spec.mem_gb
+
+    def _ram_free_bytes(self) -> int | None:
+        """MemAvailable minus what running jobs declared but do not use yet: a
+        job declared at 40 GB and at 10 GB so far will still take 30 GB."""
+        avail = self._cpu_latest.get("mem_available")
+        if avail is None:
+            return None
+        for j in self.db.active_jobs():
+            gb = self._declared_ram(j)
+            if j.state == RUNNING and gb is not None:
+                used = (self._cpu_usage.get(j.id) or {}).get("rss_now", 0)
+                avail -= max(0, int(gb * 1024**3) - used)
+        return avail
+
+    def _ram_wait(self, job: Job) -> bool:
+        """True (and one event) while free RAM cannot hold the job's --mem plus headroom."""
+        free = self._ram_free_bytes()
+        mem = self._declared_ram(job)
+        if free is None or mem is None or free / 1024**3 >= mem + config.MEM_HEADROOM_GB:
+            return False
+        self._tell_waiting(job, f"waiting for RAM: {free / 1024**3:.1f} GB free, "
+                                f"declares {mem:g} GB + {config.MEM_HEADROOM_GB:g} headroom")
+        return True
+
+    def _maybe_sample_cpu(self):
+        mono = time.monotonic()
+        if self._cpu is None or (self._cpu_last_sample is not None
+                                 and mono - self._cpu_last_sample < self.sample_interval_s):
+            return
+        dt = mono - self._cpu_last_sample if self._cpu_last_sample is not None else None
+        self._cpu_last_sample = mono
+        self._cpu_latest = s = self._cpu.sample()
+        groups, self._cpu_rows = self._cpu.processes()
+        self._cpu_ring.append({"ts": time.time(), "busy": s.get("busy_percent"),
+                               "temp_c": s.get("tctl_c"), "power_w": s.get("power_w"),
+                               "mem_used": (s["mem_total"] - s["mem_available"])
+                               if s.get("mem_total") and s.get("mem_available") else None})
+        busy_cores = (s.get("busy_percent") or 0) / 100 * self._cpu.ncpu
+        pids: dict[str, list[int]] = {}
+        for job in self.db.active_jobs():
+            if job.state != RUNNING or job.kind != "job" or not job.pgid:
+                continue
+            u = self._cpu_usage.setdefault(job.id, {"cpu_s": 0.0, "peak_rss": 0, "energy_j": 0.0})
+            cores = self._job_cpu(job, u, groups, dt)
+            u["cores_now"] = round(cores, 2)
+            if dt and s.get("power_w") and busy_cores > 0:
+                u["energy_j"] += s["power_w"] * min(1.0, cores / busy_cores) * dt
+            pids[job.id] = (cpu.cgroup_pids(u["cgroup"]) if u.get("cgroup")
+                            else [r["pid"] for r in self._cpu_rows if r["pgrp"] == job.pgid])
+        self._maybe_sample_pss(pids, mono)
+
+    def _maybe_sample_pss(self, pids: dict[str, list[int]], mono: float):
+        """PSS per running job, off the tick thread: smaps_rollup of a 46 GB
+        ComfyUI would block the 500 ms tick for about 0.4 s."""
+        self._pss = {k: v for k, v in self._pss.items() if k in pids}
+        if not pids or self._pss_busy or (self._pss_last is not None
+                                          and mono - self._pss_last < config.PSS_INTERVAL_S):
+            return
+        self._pss_last, self._pss_busy = mono, True
+        root = self._cpu.proc_root
+
+        def work():
+            return {j: cpu.pss_bytes(p, root) for j, p in pids.items()}
+
+        async def run():
+            try:
+                self._pss.update(await asyncio.to_thread(work))
+            finally:
+                self._pss_busy = False
+        self._spawn_task(run(), "pss sample")
+
+    def _job_cpu(self, job: Job, u: dict, groups: dict, dt: float | None) -> float:
+        """Threads busy now; updates cpu_s, rss_now and peak_rss. A scoped job is
+        read from its scope's cgroup (every descendant, whatever its process
+        group); an unscoped gpu job from its process group (it shares the
+        daemon's cgroup)."""
+        if runner.scoped(job.spec):
+            if "cgroup" not in u:
+                u["cgroup"] = cpu.cgroup_dir(job.pid) if job.pid else None
+            usage = cpu.cgroup_usage(u["cgroup"]) if u["cgroup"] else None
+            if usage is not None:
+                prev = u["cpu_s"]
+                u["cpu_s"], u["peak_rss"], u["rss_now"] = usage[0], max(u["peak_rss"], usage[1]), usage[2]
+                return (usage[0] - prev) / dt if dt and prev else 0.0
+        g = groups.get(job.pgid, {"cores": 0.0, "rss": 0})
+        u["rss_now"] = g["rss"]
+        u["peak_rss"] = max(u["peak_rss"], g["rss"])
+        if dt:
+            u["cpu_s"] += g["cores"] * dt
+        return g["cores"]
+
     # ---- shared admission (one rule for residents, leases and concurrency)
+
+    def _backfill(self, waiting: list[Job], active: list[Job], now: float,
+                  boosts: dict[str, int]) -> Job | None:
+        """Mini-rooms: walk the queue best first and take the first job that fits
+        beside the running shared jobs. At the first exclusive job that does not
+        fit, the card drains for it; behind it only a shared job whose own
+        --timeout ends before every running job's does may still start (EASY
+        backfill: it cannot delay the exclusive job). A running job with no
+        timeout means no drain end, so nothing jumps the exclusive job."""
+        if len(active) >= config.MAX_ACTIVE_JOBS:  # co-run cap (config.MAX_ACTIVE_JOBS): no job joins a full card
+            return None
+        drain_end = None
+        for job in rank(waiting, now, boosts):
+            if self._small_joiner(job, active):  # bounded: it ends within SMALL_WALL_S, so a drain waits at most that
+                return job
+            if drain_end is not None:
+                t = job.spec.timeout_s
+                if job.spec.shared and t and now + t <= drain_end and self._fits_alongside(job, active):
+                    return job
+                continue
+            if self._fits_alongside(job, active):
+                return job
+            if not job.spec.shared:
+                ends = [a.started_at + a.spec.timeout_s for a in active if a.started_at and a.spec.timeout_s]
+                if len(ends) < len(active):
+                    return None
+                drain_end = max(ends)
+        return None
+
+    def _small_joiner(self, job: Job, active: list[Job]) -> bool:
+        """A short, small job may start beside any running job: predicted wall <= SMALL_WALL_S, declared VRAM <=
+        SMALL_VRAM_GB, measured free VRAM >= its declaration + SMALL_MARGIN_GB (declarations of exclusive jobs are
+        not trusted), no --timed job active (its timings stay clean). RAM is checked later by the --mem gate."""
+        wall = self._wall_guess.get(job.id)
+        if wall is None:
+            fp = telemetry.fingerprint_of(job.spec.cmd) if job.spec.cmd else ""
+            wall = (telemetry.predict_wall(self.db, fp) if fp else None) or job.spec.timeout_s
+        if wall is None or wall > config.SMALL_WALL_S or job.kind != "job":
+            return False
+        if any(a.spec.timed or a.state != RUNNING for a in active):
+            return False
+        est = job.spec.estimated_vram_gb
+        if est is None and job.spec.cmd:
+            est, _ = telemetry.predict_peak(self.db, telemetry.fingerprint_of(job.spec.cmd))
+        if est is None:  # the 2 GiB default is a packing guess; a joiner needs --vram or a measured peak
+            return False
+        need = int(est * 1024**3)
+        if need > config.SMALL_VRAM_GB * 1024**3:
+            return False
+        s = self._latest_sample or {}
+        used, total = s.get("vram_used"), s.get("vram_total")
+        if used is None or total is None:
+            return False
+        return used + need + int(config.SMALL_MARGIN_GB * 1024**3) <= total
 
     def _declared_bytes(self, job: Job) -> int:
         est = job.spec.estimated_vram_gb
@@ -741,14 +1292,23 @@ class Daemon:
             return None
         return total - (self._baseline_bytes or 0) - config.RECLAIM_SLACK_BYTES
 
+    @staticmethod
+    def _resident(job: Job) -> bool:
+        """Long-lived co-tenant (lease, or shared job with no --timeout or one over RESIDENT_MIN_S)."""
+        t = job.spec.timeout_s
+        return job.kind == "lease" or t is None or t > config.RESIDENT_MIN_S
+
     def _fits_alongside(self, job: Job, active: list[Job]) -> bool:
         """Any job joins running *shared* jobs when declared VRAM fits the budget.
 
         `shared` means "others may run alongside me"; a non-shared job can still
-        join residents, but nothing joins it while it runs.
+        join residents (not transient shared jobs: its timings stay clean), but
+        nothing joins it while it runs.
         """
         if not all(a.spec.shared and a.state == RUNNING for a in active):
             return False
+        if not job.spec.shared and not all(self._resident(a) for a in active):
+            return False  # exclusive (timing) runs join residents only, never transient shared batch jobs
         budget = self._budget_bytes()
         if budget is None:
             return False
@@ -783,6 +1343,7 @@ class Daemon:
             except ProcessLookupError:
                 return False
         self._preempted.append(running_job.id)
+        self._paused_at[running_job.id] = time.time()
         self.db.add_event(running_job.id, RUNNING,
                           f"preempted by {incoming.id} (priority {incoming.priority})")
         self._start_job(incoming)
@@ -795,9 +1356,14 @@ class Daemon:
             run_dir.mkdir(parents=True, exist_ok=True)
             (run_dir / "spec.json").write_text(json.dumps(job.spec.to_dict(), indent=2))
         except OSError as exc:
-            self._force_terminal(job, FAILED, f"cannot create run dir: {exc}")
+            self._force_terminal(job, FAILED, f"cannot create run dir: {exc}",
+                                 models.CAUSE_SPAWN_FAILED)
             return
         self.db.update_job(job.id, run_dir=str(run_dir))
+        if job.spec.room == "gpu" and self._sampler is not None:
+            caps = self._sampler.caps()
+            self.db.update_job(job.id, **caps)
+            (run_dir / "caps.json").write_text(json.dumps(caps))
         transition(self.db, job.id, STARTING, msg="admitted")
         if job.kind == "lease":
             self.db.update_job(job.id, started_at=now)
@@ -818,11 +1384,14 @@ class Daemon:
             if (vram_used is not None and vram_total is not None
                     and vram_used + estimate * 1024**3 > vram_total):
                 self.db.add_event(job.id, STARTING, "admitted_with_deficit")
+        self._oom_at_start[job.id] = runner.oom_kill_count()
         try:
             proc = runner.launch(job.spec, job.id, run_dir)
         except Exception as exc:
+            self._oom_at_start.pop(job.id, None)
             transition(self.db, job.id, FAILED, error=f"spawn failed: {exc}",
-                       msg=f"spawn failed: {exc}")
+                       msg=f"spawn failed: {exc}", cause=models.CAUSE_SPAWN_FAILED,
+                       ended_at=time.time())
             self._terminal_event(job.id).set()
             self._after_terminal(job.id, FAILED)
             return
@@ -854,6 +1423,13 @@ class Daemon:
                         f"predicted wall {wall:.0f}s")
             else:
                 self._deadline_notified.discard(job.id)
+        for job in self.db.list_jobs(state=WAITING):  # short jobs first
+            if job.id not in self._wall_guess:
+                fp = telemetry.fingerprint_of(job.spec.cmd) if job.spec.cmd else ""
+                self._wall_guess[job.id] = (telemetry.predict_wall(self.db, fp) if fp else None) or job.spec.timeout_s
+            pts = small_bonus(self._wall_guess[job.id])
+            if pts:
+                boosts[job.id] = boosts.get(job.id, 0) + pts
         return boosts
 
     def _dep_blocked(self, job: Job) -> bool:
@@ -868,7 +1444,7 @@ class Daemon:
                                   f"blocked on dependency {parent_id}")
             return True
         if job.spec.after_success and parent.state != SUCCEEDED:
-            self._force_terminal(job, FAILED, "dependency failed")
+            self._force_terminal(job, FAILED, "dependency failed", models.CAUSE_DEPENDENCY)
             self._after_terminal(job.id, FAILED)
             return True
         self._dep_notified.discard(job.id)
@@ -881,7 +1457,44 @@ class Daemon:
             log.info("on-idle hook fired: %s", self.on_idle_cmd)
 
     def _after_tick(self, now: float):
+        self._cancel_orphans()
+        self._check_alerts(now)
         self._maybe_write_state(now)
+
+    def _cancel_orphans(self):
+        """`gpu-wait run` owns its job and cancels it when it exits, but a
+        SIGKILLed or crashed client cannot: the daemon cancels for it."""
+        mono = time.monotonic()
+        if self._orphan_last is not None and mono - self._orphan_last < self.alert_cfg["owner_check_s"]:
+            return
+        self._orphan_last = mono
+        for j in self.db.active_jobs():
+            gone = _run_client_gone(j) if j.state in (WAITING, STARTING, RUNNING) and j.end_state is None else None
+            if gone:
+                self._spawn_task(self.op_cancel({"job_id": j.id, "client": f"gpu-waitd: its {gone}"}),
+                                 f"orphan cancel of {j.id}")
+
+    # ---- alerts: forgotten jobs and system RAM (alerts.py)
+
+    def _check_alerts(self, now: float):
+        mono = time.monotonic()
+        if self._alert_last is not None and mono - self._alert_last < self.sample_interval_s:
+            return
+        self._alert_last = mono
+        running = [j for j in self.db.active_jobs() if j.state == RUNNING]
+        if self._owner_last is None or mono - self._owner_last >= self.alert_cfg["owner_check_s"]:
+            self._owner_last = mono
+            panes = _herdr_panes() if any((j.spec.origin.get("herdr") or {}).get("pane_id")
+                                          for j in running) else None
+            self._owner_gone = {j.id: _owner_gone(j, panes) for j in running}
+        snap = [{"id": j.id, "title": _describe(j)["title"], "room": j.spec.room,
+                 "elapsed_s": now - j.started_at - self._paused(j.id, now) if j.started_at else None,
+                 "timeout_s": j.spec.timeout_s, "idle_streak_s": self._usage_payload(j)["idle_streak_s"],
+                 "rss_gb": self._cpu_payload(j)["rss_gb"], "owner_gone": self._owner_gone.get(j.id)}
+                for j in running]
+        for a in self._alerter.update(alerts.evaluate(snap, self._memory_payload(), self.alert_cfg), now):
+            if a.job_id:
+                self.db.add_event(a.job_id, RUNNING, f"alert: {a.title}: {a.body}")
 
     # ---- state.json for the plasmoid (Phase 6)
 
@@ -903,37 +1516,59 @@ class Daemon:
     def _state_payload(self, now: float) -> dict:
         gpu = self.op_gpu({})
         telemetry_block = {k: gpu.get(k) for k in
-                           ("vram_used", "vram_total", "busy_percent", "temp_c", "power_w")}
-        running = None
-        queue = []
-        for j in self.db.active_jobs():
+                           ("vram_used", "vram_total", "busy_percent", "temp_c", "junction_c", "mem_temp_c", "power_w")}
+        running_jobs, queue = self._room_cards("gpu", now)
+        processes = [{"pid": pr.pid, "name": pr.comm, "vram_kib": pr.vram_kib, "gtt_kib": pr.gtt_kib,
+                      "klass": pr.klass, "job_id": pr.job_id, "managed": pr.managed}
+                     for pr in procs.scan(pdev=self._pdev)]
+        idle_holders = [{"id": j.id, "cmd": " ".join(j.spec.cmd or []),
+                         **self._usage_payload(j)}
+                        for j in self._active("gpu")
+                        if j.state == RUNNING and self._usage_payload(j)["idle_flag"]]
+        cpu_block = self.op_cpu({})
+        del cpu_block["ok"]
+        job_pgids = {j.pgid: j.id for j in self.db.active_jobs() if j.pgid}
+        top = sorted((r for r in self._cpu_rows if r["cores"] >= 0.05), key=lambda r: -r["cores"])[:12]
+        cpu_block["processes"] = [{**r, "job_id": job_pgids.get(r["pgrp"]) or _scope_job(r["pid"])}
+                                  for r in top]
+        cpu_block["running_jobs"], cpu_block["queue"] = self._room_cards("cpu", now)
+        return {"ts": now, "telemetry": telemetry_block, "idle_holders": idle_holders,
+                "memory": gpu.get("memory"),
+                "idle_flag_s": self.idle_flag_s, "ring": gpu.get("ring", []),
+                "baseline_bytes": gpu.get("baseline_bytes"), "reclaim": gpu.get("reclaim"),
+                "thermal_hold": gpu.get("thermal_hold", False), "hold": gpu.get("hold"),
+                "budget_bytes": gpu.get("budget_bytes"), "declared_bytes": gpu.get("declared_bytes"),
+                # `running` (first running job) stays for widgets installed before
+                # running_jobs existed; they read it until plasmashell restarts
+                "running": running_jobs[0] if running_jobs else None,
+                "running_jobs": running_jobs, "queue": queue, "processes": processes,
+                "cpu": cpu_block, "alerts": gpu.get("alerts", [])}
+
+    def _room_cards(self, room: str, now: float) -> tuple[list[dict], list[dict]]:
+        """(running cards, waiting cards in admission order) for one room."""
+        running_jobs = []
+        for j in self._active(room):
             if j.state != RUNNING:
                 continue
             fp = telemetry.fingerprint_of(j.spec.cmd) if j.spec.cmd else ""
             wall = telemetry.predict_wall(self.db, fp) if fp else None
             elapsed = now - j.started_at if j.started_at else None
-            running = {"id": j.id, "cmd": " ".join(j.spec.cmd or []), "kind": j.kind,
-                       "elapsed_s": elapsed,
-                       "predicted_remaining_s": (max(0.0, wall - elapsed)
-                                                 if wall is not None and elapsed is not None
-                                                 else None)}
-            break
-        waiting = self.db.list_jobs(state=WAITING)
+            running_jobs.append({
+                **_card(j), "elapsed_s": elapsed, **self._usage_payload(j),
+                "progress": self._progress(j, now), "cpu": self._cpu_payload(j),
+                "predicted_remaining_s": (max(0.0, wall - elapsed)
+                                          if wall is not None and elapsed is not None else None)})
+        queue = []
+        waiting = [j for j in self.db.list_jobs(state=WAITING) if j.spec.room == room]
         for j in _pick_order(waiting, now):
             fp = telemetry.fingerprint_of(j.spec.cmd) if j.spec.cmd else ""
-            queue.append({"id": j.id, "cmd": " ".join(j.spec.cmd or []),
-                          "effective_priority": effective_priority(j, now),
+            queue.append({**_card(j), "effective_priority": effective_priority(j, now),
                           "predicted_wall_s": telemetry.predict_wall(self.db, fp) if fp else None})
-        processes = [{"pid": pr.pid, "name": pr.comm, "vram_kib": pr.vram_kib, "gtt_kib": pr.gtt_kib,
-                      "klass": pr.klass, "job_id": pr.job_id, "managed": pr.managed}
-                     for pr in sorted(procs.scan(), key=lambda x: -x.vram_kib)]
-        return {"ts": now, "telemetry": telemetry_block, "ring": gpu.get("ring", []),
-                "baseline_bytes": gpu.get("baseline_bytes"), "reclaim": gpu.get("reclaim"),
-                "thermal_hold": gpu.get("thermal_hold", False),
-                "budget_bytes": gpu.get("budget_bytes"), "declared_bytes": gpu.get("declared_bytes"),
-                "running": running, "queue": queue, "processes": processes}
+        return running_jobs, queue
 
     def _after_terminal(self, job_id: str, end_state: str):
+        self._paused_at.pop(job_id, None)
+        self._paused_s.pop(job_id, None)
         self._resume_preempted(time.monotonic())
         self._cois_complete(job_id)
 
@@ -955,13 +1590,21 @@ class Daemon:
         except OSError:
             log.exception("cois task %s %s failed", verb, task_id)
 
+    def _paused(self, job_id: str, now: float) -> float:
+        """Seconds a job has spent SIGSTOPped by preemption, up to now."""
+        at = self._paused_at.get(job_id)
+        return self._paused_s.get(job_id, 0.0) + (now - at if at is not None else 0.0)
+
     def _resume_preempted(self, now: float):
         if not self._preempted:
             return
-        active = self.db.active_jobs()
+        active = self._active("gpu")
         if any(j.id not in self._preempted for j in active):
             return  # preemptor (or something else) still holds the slot
         job_id = self._preempted.pop(0)
+        at = self._paused_at.pop(job_id, None)
+        if at is not None:
+            self._paused_s[job_id] = self._paused_s.get(job_id, 0.0) + time.time() - at
         job = self.db.get_job(job_id)
         if job is None:
             return
@@ -978,7 +1621,8 @@ class Daemon:
         log.info("recovering jobs in flight")
         for job in self.db.active_jobs():
             if job.state == STARTING:
-                self._force_terminal(job, FAILED, "daemon restart during start")
+                self._force_terminal(job, FAILED, "daemon restart during start",
+                                     models.CAUSE_DAEMON_RESTART)
             elif job.state == RUNNING:
                 if job.kind == "lease":
                     self.db.add_event(job.id, RUNNING,
@@ -989,15 +1633,17 @@ class Daemon:
                     self.db.add_event(job.id, RUNNING,
                                       f"daemon restarted; re-attached to pid {job.pid}")
                 else:
-                    self._force_terminal(job, FAILED, "daemon restart")
+                    self._force_terminal(job, FAILED, "daemon restart",
+                                         models.CAUSE_DAEMON_RESTART)
             elif job.state == RECLAIMING:
                 if job.end_state is None:
-                    self._force_terminal(job, FAILED, "daemon restart during reclaim")
+                    self._force_terminal(job, FAILED, "daemon restart during reclaim",
+                                         models.CAUSE_DAEMON_RESTART)
                 else:
                     self._reclaim_since[job.id] = time.monotonic()
 
-    def _force_terminal(self, job: Job, end: str, msg: str):
-        self.db.update_job(job.id, state=end, ended_at=time.time(), error=msg)
+    def _force_terminal(self, job: Job, end: str, msg: str, cause: str):
+        self.db.update_job(job.id, state=end, ended_at=time.time(), error=msg, cause=cause)
         self.db.add_event(job.id, end, msg)
         self._terminal_event(job.id).set()
 
@@ -1040,6 +1686,9 @@ class Daemon:
             "pgid": job.pgid,
             "run_dir": job.run_dir,
             "cmd": job.spec.cmd if job.kind == "job" else None,
+            "cause": job.end_cause,
+            "mean_busy_pct": job.mean_busy_pct,
+            "idle_s": job.idle_s,
         }
         base = Path(job.run_dir) if job.run_dir else self.runs_dir / job.id
         try:
@@ -1055,6 +1704,72 @@ class Daemon:
 
     def _terminal_event(self, job_id: str) -> asyncio.Event:
         return self._ensure_terminal(job_id)
+
+
+def _describe(job: Job) -> dict:
+    """Title, one-line origin and the origin itself, for CLI and widget."""
+    t = (origin.title(job.spec.cmd, job.spec.label) if job.kind == "job"
+         else job.spec.label or f"lease {job.spec.lease_holder}")
+    return {"title": t, "label": job.spec.label, "from": origin.summary(job.spec.origin),
+            "origin": job.spec.origin}
+
+
+def _run_client_gone(job: Job) -> str | None:
+    """Why the `gpu-wait run` client that owns this job is gone, or None."""
+    for w in (job.spec.origin or {}).get("owners", []):
+        if w.get("what") == origin.RUN_CLIENT and not origin.alive(w):
+            return f"{w['what']} client (pid {w['pid']}) exited"
+    return None
+
+
+def _owner_gone(job: Job, panes: set[str] | None) -> str | None:
+    """Why the session that launched a running job is gone, or None. A gone
+    run client is not reported: _cancel_orphans ends that job instead."""
+    o = job.spec.origin or {}
+    for w in o.get("owners", []):
+        if w.get("what") != origin.RUN_CLIENT and not origin.alive(w):
+            return f"{w['what']} (pid {w['pid']}) exited"
+    pane = (o.get("herdr") or {}).get("pane_id")
+    if pane and panes is not None and pane not in panes:
+        return f"herdr pane {pane} is closed"
+    return None
+
+
+def _herdr_panes() -> set[str] | None:
+    """Live herdr pane ids; None when herdr cannot be asked (then nothing is called closed)."""
+    try:
+        return {p["pane_id"] for p in origin._herdr("herdr", "pane", "list")["panes"]}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return None
+
+
+def _scope_job(pid: int) -> str | None:
+    """Job id when pid lives in a cpu-room job's scope (gwr-<id>.scope)."""
+    d = cpu.cgroup_dir(pid)
+    name = d.name if d else ""
+    return name[4:-6] if name.startswith("gwr-") and name.endswith(".scope") else None
+
+
+def _rooms(req: dict) -> tuple[str, ...]:
+    """`room` of a hold/release request: one room, or "all"."""
+    room = req.get("room") or "gpu"
+    if room == "all":
+        return models.ROOMS
+    if room not in models.ROOMS:
+        raise BadRequest(f"unknown room: {room}")
+    return (room,)
+
+
+def _card(job: Job) -> dict:
+    """Fields every widget job card shows, running or waiting."""
+    d = _describe(job)
+    o = job.spec.origin
+    return {"id": job.id, "state": job.state, "kind": job.kind, "title": d["title"],
+            "from": d["from"], "repo": o.get("repo"), "agent": o.get("agent"),
+            "pane": (o.get("herdr") or {}).get("pane_id"),
+            "cmd": " ".join(job.spec.cmd or []), "cwd": job.spec.cwd,
+            "submitted_at": job.submitted_at, "priority": job.priority, "room": job.spec.room,
+            "cores": job.spec.cores, "mem_gb": job.spec.mem_gb}
 
 
 def _size(path: Path) -> int:
@@ -1102,6 +1817,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="run CMD once when the queue empties and once when it refills")
     p.add_argument("--state-json", default=None,
                    help="path of the live state file for the plasmoid (default: $XDG_RUNTIME_DIR/gpu-waiting-room/state.json)")
+    p.add_argument("--cpu-reserve-threads", type=float, default=config.CPU_RESERVE_THREADS,
+                   help="threads the cpu room leaves free for the desktop")
+    p.add_argument("--cpu-reserve-gb", type=float, default=config.CPU_RESERVE_GB,
+                   help="RAM the cpu room leaves free for the desktop")
+    p.add_argument("--idle-flag-min", type=float, default=config.IDLE_FLAG_MIN,
+                   help="flag a running job whose GPU stayed under 5%% busy this many minutes")
     return p
 
 
@@ -1113,6 +1834,9 @@ def main(argv: list[str] | None = None) -> int:
                     tick_s=args.tick, strict_reclaim=args.strict_reclaim,
                     reclaim_timeout_s=args.reclaim_timeout,
                     thermal_max_c=args.thermal_max_c, on_idle=args.on_idle,
+                    idle_flag_s=args.idle_flag_min * 60,
+                    cpu_reserve_threads=args.cpu_reserve_threads,
+                    cpu_reserve_gb=args.cpu_reserve_gb,
                     state_path=Path(args.state_json) if args.state_json else config.default_state_json())
     try:
         asyncio.run(daemon.run_forever())

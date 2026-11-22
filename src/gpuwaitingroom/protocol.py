@@ -22,10 +22,6 @@ def encode(obj: dict) -> bytes:
     return (json.dumps(obj, separators=(",", ":")) + "\n").encode()
 
 
-def decode(line: bytes) -> dict:
-    return json.loads(line)
-
-
 def check(resp: dict) -> dict:
     if not resp.get("ok"):
         raise RPCError(resp.get("error", "unknown error"))

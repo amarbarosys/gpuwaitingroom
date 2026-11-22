@@ -1,12 +1,13 @@
 [project]
 name = "gpuwaitingroom"
-version = "0.1.0"
+version = "0.6.0"
 description = "Local GPU resource manager: unified admission queue for the RX 7900 XTX"
 requires-python = ">=3.11"
 dependencies = []
 
 [project.scripts]
 gpu-wait = "gpuwaitingroom.cli:main"
+cpu-wait = "gpuwaitingroom.cli:main_cpu"
 gpu-waitd = "gpuwaitingroom.daemon:main"
 
 [dependency-groups]

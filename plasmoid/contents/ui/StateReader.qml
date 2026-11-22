@@ -10,10 +10,13 @@ Item {
 
     property string path
     property int intervalMs: 2000
-    property var state: null
+    property var snapshot: null
     property bool available: false
 
     property int _failCount: 0
+    readonly property int failures: _failCount
+    // wall clock in seconds at the last poll, to judge snapshot.ts freshness
+    property real now: Date.now() / 1000
 
     readonly property string _cmd: "cat " + root.path
 
@@ -23,12 +26,13 @@ Item {
         connectedSources: [root._cmd]
         interval: root.intervalMs
         onNewData: function (sourceName, data) {
+            root.now = Date.now() / 1000
             if (data["exit code"] !== 0) {
                 root._onFailure()
                 return
             }
             try {
-                root.state = JSON.parse(data.stdout)
+                root.snapshot = JSON.parse(data.stdout)
                 root.available = true
                 root._failCount = 0
             } catch (e) {

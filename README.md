@@ -15,6 +15,10 @@ systemctl --user enable --now gpu-waitd            # user unit, autostarts the d
 kpackagetool6 -t Plasma/Applet -i plasmoid/         # org.amarbaro.gpuwaitingroom panel widget
 ```
 
+The widget source is `plasmoid/` and nothing else: edit there, then `kpackagetool6 -t Plasma/Applet -u plasmoid/` and
+restart plasmashell (`systemctl --user restart plasma-plasmashell`). Check a QML change before the restart with
+`plasmawindowed org.amarbaro.gpuwaitingroom`. Colours and radii live in `plasmoid/contents/ui/tokens.js` (amarbaroHQ tokens).
+
 The systemd unit is at `systemd/gpu-waitd.service`; it runs
 `~/.local/bin/gpu-waitd` under the user's default target. The plasmoid polls
 `$XDG_RUNTIME_DIR/gpu-waiting-room/state.json`, written by the daemon every

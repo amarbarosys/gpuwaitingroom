@@ -33,7 +33,10 @@ CREATE TABLE IF NOT EXISTS jobs (
   end_state TEXT,
   fingerprint TEXT,
   peak_vram_gb REAL,
-  wall_s REAL
+  wall_s REAL,
+  cause TEXT,
+  mean_busy_pct REAL,
+  idle_s REAL
 );
 CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -45,12 +48,31 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, priority, submitted_at);
 CREATE INDEX IF NOT EXISTS jobs_fingerprint ON jobs(fingerprint, ended_at);
 CREATE INDEX IF NOT EXISTS events_job ON events(job_id, id);
+CREATE TABLE IF NOT EXISTS hold (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  reason TEXT NOT NULL,
+  held_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS holds (
+  room TEXT PRIMARY KEY,
+  reason TEXT NOT NULL,
+  held_at REAL NOT NULL
+);
 """
 
 _JOB_COLUMNS = {
     "state", "started_at", "ended_at", "pid", "pgid", "exit_code", "error",
     "run_dir", "end_state", "fingerprint", "peak_vram_gb", "wall_s",
+    "cause", "mean_busy_pct", "idle_s", "cpu_s", "peak_rss_gb", "energy_wh",
+    "lact_profile", "sclk_max_mhz", "mclk_max_mhz", "power_cap_w",
 }
+
+# Columns added after the first release: (name, type). Older databases get
+# them via ALTER TABLE; existing rows read NULL.
+_ADDED_COLUMNS = (("cause", "TEXT"), ("mean_busy_pct", "REAL"), ("idle_s", "REAL"),
+                  ("cpu_s", "REAL"), ("peak_rss_gb", "REAL"), ("energy_wh", "REAL"),
+                  ("lact_profile", "TEXT"), ("sclk_max_mhz", "INTEGER"),
+                  ("mclk_max_mhz", "INTEGER"), ("power_cap_w", "REAL"))
 
 _ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -96,6 +118,14 @@ class DB:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(_SCHEMA)
+        have = {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)")}
+        for name, typ in _ADDED_COLUMNS:
+            if name not in have:
+                self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {name} {typ}")
+        # the single pre-rooms hold was a GPU hold
+        self.conn.execute("INSERT OR IGNORE INTO holds (room, reason, held_at) "
+                          "SELECT 'gpu', reason, held_at FROM hold WHERE id = 1")
+        self.conn.execute("DELETE FROM hold")
         self.conn.commit()
 
     def close(self) -> None:
@@ -128,12 +158,12 @@ class DB:
                                 (job_id,)).fetchone()
         return self._to_job(row) if row else None
 
-    def list_jobs(self, state: str | None = None, limit: int | None = None) -> list[Job]:
+    def list_jobs(self, state: str | list[str] | None = None, limit: int | None = None) -> list[Job]:
         sql = "SELECT * FROM jobs"
         args: tuple = ()
         if state is not None:
-            sql += " WHERE state = ?"
-            args = (state,)
+            args = (state,) if isinstance(state, str) else tuple(state)
+            sql += f" WHERE state IN ({','.join('?' * len(args))})"
         sql += " ORDER BY submitted_at"
         if limit is not None:
             sql += " LIMIT ?"
@@ -158,6 +188,27 @@ class DB:
                ORDER BY ended_at DESC LIMIT ?""",
             (fingerprint, *tuple(TERMINAL), limit)).fetchall()
         return [self._to_job(r) for r in rows]
+
+    # ---- hold ----
+
+    def get_hold(self, room: str = "gpu") -> dict | None:
+        row = self.conn.execute(
+            "SELECT reason, held_at FROM holds WHERE room = ?", (room,)).fetchone()
+        return {"reason": row["reason"], "held_at": row["held_at"]} if row else None
+
+    def set_hold(self, reason: str, room: str = "gpu") -> dict:
+        held_at = time.time()
+        self.conn.execute(
+            "INSERT INTO holds (room, reason, held_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(room) DO UPDATE SET reason = excluded.reason, "
+            "held_at = excluded.held_at",
+            (room, reason, held_at))
+        self.conn.commit()
+        return {"reason": reason, "held_at": held_at}
+
+    def clear_hold(self, room: str = "gpu") -> None:
+        self.conn.execute("DELETE FROM holds WHERE room = ?", (room,))
+        self.conn.commit()
 
     # ---- events ----
 
@@ -199,6 +250,16 @@ class DB:
             fingerprint=row["fingerprint"],
             peak_vram_gb=row["peak_vram_gb"],
             wall_s=row["wall_s"],
+            cause=row["cause"],
+            mean_busy_pct=row["mean_busy_pct"],
+            idle_s=row["idle_s"],
+            cpu_s=row["cpu_s"],
+            peak_rss_gb=row["peak_rss_gb"],
+            energy_wh=row["energy_wh"],
+            lact_profile=row["lact_profile"],
+            sclk_max_mhz=row["sclk_max_mhz"],
+            mclk_max_mhz=row["mclk_max_mhz"],
+            power_cap_w=row["power_cap_w"],
         )
 
     @staticmethod
