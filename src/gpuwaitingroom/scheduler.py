@@ -21,7 +21,7 @@ TRANSITIONS: dict[str, frozenset[str]] = {
     WAITING: frozenset({STARTING, CANCELLED}),
     STARTING: frozenset({RUNNING, FAILED}),
     RUNNING: frozenset({RECLAIMING}),
-    RECLAIMING: frozenset({SUCCEEDED, FAILED, CANCELLED}),
+    RECLAIMING: frozenset({SUCCEEDED, FAILED, CANCELLED, WAITING}),  # WAITING: preempted, requeued
 }
 
 

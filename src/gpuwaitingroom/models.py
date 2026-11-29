@@ -30,7 +30,8 @@ CAUSE_SIGNAL = "signal"            # killed by a signal the daemon did not send
 CAUSE_DAEMON_RESTART = "daemon-restart"
 CAUSE_SPAWN_FAILED = "spawn-failed"
 CAUSE_DEPENDENCY = "dependency-failed"
-CAUSE_UNKNOWN = "unknown"          # re-attached job exited while the daemon was away
+CAUSE_PREEMPTED = "preempted"      # stopped for a waiter; the row goes back to waiting, not terminal
+CAUSE_UNKNOWN = "unknown"        # re-attached job exited while the daemon was away
 
 ROOMS = ("gpu", "cpu")
 
@@ -56,6 +57,7 @@ class JobSpec:
     preemptible: bool = False
     shared: bool = False  # may co-run with other shared jobs when declared VRAM fits
     timed: bool = False  # host-timed gpu job: the cpu room admits nothing while it is active
+    exclusive: bool = False  # --exclusive: timed stint, never shared, preempted or downgraded (implies timed)
     deadline: float | None = None
     after: str | None = None
     after_success: bool = False
@@ -75,8 +77,22 @@ class JobSpec:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
+    def pinned(self) -> bool:
+        """Marked as a timed or exclusive stint (flag, label word or GPUWR_EXCLUSIVE env): the daemon
+        never downgrades it to shared and never preempts it."""
+        label = (self.label or "").lower()
+        return (self.exclusive or self.timed or "timed" in label or "exclusive" in label
+                or self.env.get("GPUWR_EXCLUSIVE", "").lower() in ("1", "true", "yes"))
+
+    def flag_conflict(self) -> str | None:
+        if self.exclusive and (self.shared or self.preemptible):
+            return "exclusive cannot be shared or preemptible (it is a timed stint that nothing joins or stops)"
+        return None
+
     def validate(self) -> str | None:
         """Return an error string, or None when the spec is acceptable."""
+        if self.flag_conflict():
+            return self.flag_conflict()
         if self.room not in ROOMS:
             return f"unknown room: {self.room} (want {' or '.join(ROOMS)})"
         if self.room == "cpu" and self.kind != "job":
@@ -137,6 +153,7 @@ class Job:
     sclk_max_mhz: int | None = None
     mclk_max_mhz: int | None = None
     power_cap_w: float | None = None
+    preemptions: int | None = None      # times the daemon stopped it for a waiter and requeued it
 
     @property
     def end_cause(self) -> str | None:

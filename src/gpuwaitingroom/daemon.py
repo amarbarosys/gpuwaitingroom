@@ -60,7 +60,10 @@ class Daemon:
                  idle_flag_s: float = config.IDLE_FLAG_MIN * 60,
                  cpu_reserve_threads: float = config.CPU_RESERVE_THREADS,
                  cpu_reserve_gb: float = config.CPU_RESERVE_GB,
-                 alert_cfg: dict | None = None, notify=None):
+                 alert_cfg: dict | None = None, notify=None,
+                 preempt_wait_s: float = config.PREEMPT_WAIT_S,
+                 low_use_s: float = config.LOW_USE_S,
+                 low_use_busy_pct: float = config.LOW_USE_BUSY_PCT):
         self.db_path = Path(db_path or config.default_db())
         self.socket_path = Path(socket_path or config.default_socket())
         self.runs_dir = Path(runs_dir or config.default_runs_dir())
@@ -72,6 +75,13 @@ class Daemon:
         self._card_dir_override = card_dir
         self.sample_interval_s = sample_interval_s
         self.idle_flag_s = idle_flag_s
+        self.preempt_wait_s = preempt_wait_s
+        self.low_use_s = low_use_s
+        self.low_use_busy_pct = low_use_busy_pct
+        # job_id -> monotonic start of the current stretch under low_use_busy_pct % GPU busy (memory only)
+        self._low_since: dict[str, float] = {}
+        # waiting jobs a preemption was made for: they outrank everything until they start
+        self._owed: set[str] = set()
         self.db: DB | None = None
         self._lock_fd: int | None = None
         self._server = None
@@ -180,6 +190,8 @@ class Daemon:
                 await self._respond(writer, await self.op_cancel(req))
             elif op in ("defer", "resume"):
                 await self._respond(writer, self.op_defer(req, op == "defer"))
+            elif op == "set":
+                await self._respond(writer, self.op_set(req))
             elif op == "wait":
                 await self._respond(writer, await self.op_wait(req))
             elif op == "logs":
@@ -275,6 +287,8 @@ class Daemon:
             "deadline": job.spec.deadline,
             "preemptible": job.spec.preemptible,
             "shared": job.spec.shared,
+            "exclusive": job.spec.exclusive or job.spec.timed,
+            "preemptions": job.preemptions or 0,
             "after": job.spec.after,
             "override": job.spec.override,
             "client": job.spec.client,
@@ -553,6 +567,61 @@ class Daemon:
         self.db.add_event(job.id, WAITING, f"{'deferred' if on else 'resumed'} by {who}")
         return {"ok": True, "job_id": job.id, "deferred": on}
 
+    def op_set(self, req: dict) -> dict:
+        """Change flags of a waiting job (all) or a running job (shared, preemptible only); the next
+        admission pass honours it. Logged as an event; persisted in the spec."""
+        job = self.db.get_job(_job_id(req))
+        if job is None:
+            raise UnknownJob(req["job_id"])
+        who = req.get("client") or "api"
+        changes = {k: req[k] for k in ("shared", "preemptible", "priority", "vram") if req.get(k) is not None}
+        if not changes:
+            raise BadRequest("nothing to set: give --shared/--no-shared, --preemptible/--no-preemptible, "
+                             "--priority or --vram")
+        running = job.state == RUNNING and job.kind == "job"
+        if job.state != WAITING and not running:
+            raise BadRequest(f"job {job.id} is {job.state}: only a waiting or running job can be changed")
+        if running and set(changes) - {"shared", "preemptible"}:
+            raise BadRequest(f"job {job.id} is running: only --shared and --preemptible can change "
+                             f"(not {', '.join(sorted(set(changes) - {'shared', 'preemptible'}))})")
+        for k in ("shared", "preemptible"):
+            if k in changes and not isinstance(changes[k], bool):
+                raise BadRequest(f"{k} must be true or false")
+        if "priority" in changes and (not isinstance(changes["priority"], int) or isinstance(changes["priority"], bool)
+                                      or not models.MIN_PRIORITY <= changes["priority"] <= models.MAX_PRIORITY):
+            raise BadRequest(f"priority out of range {models.MIN_PRIORITY}..{models.MAX_PRIORITY}")
+        if "vram" in changes and (isinstance(changes["vram"], bool) or not isinstance(changes["vram"], (int, float))
+                                  or changes["vram"] <= 0):
+            raise BadRequest("vram must be a positive number of GB")
+        spec = JobSpec.from_dict(job.spec.to_dict())
+        was = {"shared": spec.shared, "preemptible": spec.preemptible, "priority": spec.priority,
+               "vram": spec.estimated_vram_gb}
+        for k in ("shared", "preemptible", "priority"):
+            if k in changes:
+                setattr(spec, k, changes[k])
+        if "vram" in changes:
+            spec.estimated_vram_gb = float(changes["vram"])
+        if spec.flag_conflict():
+            raise BadRequest(spec.flag_conflict())
+        if running and spec.shared:
+            self._declare_measured(job, spec)  # others will join on its declaration: it must not undercount
+        self.db.update_spec(job.id, spec)
+        now_ = {"shared": spec.shared, "preemptible": spec.preemptible, "priority": spec.priority,
+                "vram": spec.estimated_vram_gb}
+        diff = ", ".join(f"{k} {was[k]} -> {now_[k]}" for k in now_ if was[k] != now_[k]) or "no change"
+        self.db.add_event(job.id, job.state, f"set by {who}: {diff}")
+        if job.run_dir:
+            try:
+                (Path(job.run_dir) / "spec.json").write_text(json.dumps(spec.to_dict(), indent=2))
+            except OSError:
+                pass
+        return {"ok": True, "job": self._payload(self.db.get_job(job.id))}
+
+    def _declare_measured(self, job: Job, spec: JobSpec):
+        """Raise a job's declared VRAM to the peak measured so far (never lower it)."""
+        peak = self._peaks.get(job.id, 0) / 1024**3
+        spec.estimated_vram_gb = round(max(self._declared_bytes(job) / 1024**3, peak), 3)
+
     async def op_cancel(self, req: dict) -> dict:
         job = self.db.get_job(_job_id(req))
         if job is None:
@@ -564,7 +633,7 @@ class Daemon:
             return {"ok": True, "job_id": job.id, "state": CANCELLED}
         if job.state in (STARTING, RUNNING, RECLAIMING):
             if job.state == RECLAIMING:
-                if job.end_state is None:
+                if job.end_state in (None, WAITING):  # WAITING: preempted and about to requeue; cancel wins
                     self.db.update_job(job.id, end_state=CANCELLED,
                                        cause=models.CAUSE_CANCELLED, error=who)
                     self.db.add_event(job.id, CANCELLED, f"{who} during reclaim")
@@ -959,6 +1028,10 @@ class Daemon:
                 self._peaks[job.id] = max(self._peaks.get(job.id, 0), delta)
             if busy is not None:
                 self._account_busy(job.id, busy, mono)
+                if busy < self.low_use_busy_pct:
+                    self._low_since.setdefault(job.id, mono)
+                else:
+                    self._low_since.pop(job.id, None)
 
     def _account_busy(self, job_id: str, busy: int, mono: float):
         """Per running job: busy % sum and time held below IDLE_BUSY_PCT.
@@ -1007,7 +1080,27 @@ class Daemon:
             }
         return ready
 
+    def _requeue(self, job: Job):
+        """A preempted job's process is gone and the card reclaimed: same row, same spec, back to waiting. Its
+        owner's `wait` and log stream stay open; submitted_at restarts so it does not out-age the waiter it
+        yielded to."""
+        for d in (self._peaks, self._cpu_usage, self._usage, self._low_since, self._cpu_notified,
+                  self._reclaim_since, self._reclaim_info, self._wall_guess, self._stragglers_termed,
+                  self._paused_at, self._paused_s, self._oom_at_start):
+            d.pop(job.id, None)
+        for s in (self._reclaim_warned, self._thermal_notified, self._stragglers_killed, self._deadline_notified):
+            s.discard(job.id)
+        n = (job.preemptions or 0) + 1
+        wall = time.time() - job.started_at if job.started_at else 0.0
+        self.db.update_job(job.id, state=WAITING, submitted_at=time.time(), started_at=None, ended_at=None,
+                           pid=None, pgid=None, exit_code=None, error=None, end_state=None, cause=None,
+                           wall_s=None, preemptions=n)
+        self.db.add_event(job.id, WAITING, f"requeued after {wall:.0f}s run (preemption {n}); same spec")
+        log.info("job %s requeued (preemption %d)", job.id, n)
+
     def _finalize(self, job: Job):
+        if job.end_state == WAITING:
+            return self._requeue(job)
         end = job.end_state or FAILED
         now = time.time()
         wall = (now - job.started_at) if job.started_at else None
@@ -1058,6 +1151,8 @@ class Daemon:
                 return
             job = self._backfill(waiting, active, now, boosts)
             if job is None:
+                if not self._preempt_for_waiter(active, waiting, now, boosts):
+                    self._downgrade_low_use(active, waiting)
                 return
         else:
             job = pick_next(waiting, now, boosts)
@@ -1314,6 +1409,73 @@ class Daemon:
             return False
         return self._declared_bytes(job) + sum(self._declared_bytes(a) for a in active) <= budget
 
+    def _admits_after(self, job: Job, rest: list[Job]) -> bool:
+        """Could `job` start if only `rest` kept running?"""
+        return len(rest) < config.MAX_ACTIVE_JOBS and (not rest or self._fits_alongside(job, rest))
+
+    def _preempt_for_waiter(self, active: list[Job], waiting: list[Job], now: float,
+                            boosts: dict[str, int]) -> bool:
+        """Kill-and-requeue: a waiter that waited over preempt_wait_s may stop running --preemptible jobs.
+
+        Qualifies: any exclusive (non-shared) waiter, or a shared waiter whose effective priority beats the victim's
+        priority. Needs the stop to let the waiter start (the rest must admit it). The victim is SIGTERMed (grace, then
+        SIGKILL on its group), marked preempted and put back to waiting with the same spec, so its owner's `wait`
+        keeps blocking and it resumes later. Pinned (timed/exclusive) jobs, jobs preempted MAX_PREEMPTIONS times and
+        SIGSTOPped ones are never victims. Returns True when a stop was started."""
+        if (any(a.state != RUNNING or a.end_state is not None for a in active)
+                or self._thermal_hold_active()):
+            return False
+        pool = [a for a in active if a.kind == "job" and a.spec.preemptible and not a.spec.pinned()
+                and a.id not in self._preempted and (a.preemptions or 0) < config.MAX_PREEMPTIONS]
+        if not pool:
+            return False
+        for w in rank(waiting, now, boosts):
+            if now - w.submitted_at < self.preempt_wait_s:
+                continue
+            w_eff = effective_priority(w, now) + boosts.get(w.id, 0)
+            cands = sorted((v for v in pool if not w.spec.shared or v.priority < w_eff),
+                           key=lambda v: (v.priority, -(v.started_at or 0)))
+            chosen: list[Job] = []
+            for v in cands:
+                chosen.append(v)
+                ids = {c.id for c in chosen}
+                if self._admits_after(w, [a for a in active if a.id not in ids]):
+                    self._owed.add(w.id)
+                    for victim in chosen:
+                        self._preempt_kill(victim, w, now)
+                    return True
+        return False
+
+    def _preempt_kill(self, victim: Job, waiter: Job, now: float):
+        # end_state first: the supervisor honours it on exit and _finalize requeues instead of ending the job
+        self.db.update_job(victim.id, end_state=WAITING, cause=models.CAUSE_PREEMPTED)
+        self.db.add_event(victim.id, RUNNING,
+                          f"preempted by {waiter.id} (waited {now - waiter.submitted_at:.0f}s): SIGTERM, "
+                          f"SIGKILL after the grace; requeued once it exits")
+        log.info("job %s preempted for %s", victim.id, waiter.id)
+        self._spawn_task(self._kill(victim), f"preempt kill of {victim.id}")
+
+    def _downgrade_low_use(self, active: list[Job], waiting: list[Job]):
+        """An exclusive job under low_use_busy_pct % GPU busy for low_use_s while others wait becomes shared,
+        so shared jobs that fit in free VRAM can co-run. Timed/exclusive-marked jobs are never touched. Its declared
+        VRAM is raised to the measured peak first: joiners pack on that number."""
+        if not waiting:
+            return
+        mono = time.monotonic()
+        for a in active:
+            since = self._low_since.get(a.id)
+            if (a.state != RUNNING or a.kind != "job" or a.spec.shared or a.spec.pinned()
+                    or a.end_state is not None or since is None or mono - since < self.low_use_s):
+                continue
+            spec = JobSpec.from_dict(a.spec.to_dict())
+            spec.shared = True
+            self._declare_measured(a, spec)
+            self.db.update_spec(a.id, spec)
+            self.db.add_event(a.id, RUNNING,
+                              f"downgraded to shared: GPU busy under {self.low_use_busy_pct:g}% for "
+                              f"{mono - since:.0f}s while {len(waiting)} job(s) wait; declares "
+                              f"{spec.estimated_vram_gb:g} GB")
+
     def _try_preempt(self, active: list[Job], waiting: list[Job], now: float,
                       boosts: dict[str, int]) -> bool:
         """Preempt the sole running preemptible job for a priority>=90 arrival.
@@ -1430,6 +1592,9 @@ class Daemon:
             pts = small_bonus(self._wall_guess[job.id])
             if pts:
                 boosts[job.id] = boosts.get(job.id, 0) + pts
+            if job.id in self._owed:  # a preemption was made for it: the freed slot is its, not the victim's
+                boosts[job.id] = boosts.get(job.id, 0) + 10_000
+        self._owed &= {j.id for j in self.db.list_jobs(state=WAITING)}
         return boosts
 
     def _dep_blocked(self, job: Job) -> bool:
@@ -1823,6 +1988,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="RAM the cpu room leaves free for the desktop")
     p.add_argument("--idle-flag-min", type=float, default=config.IDLE_FLAG_MIN,
                    help="flag a running job whose GPU stayed under 5%% busy this many minutes")
+    p.add_argument("--preempt-wait", type=float, default=config.PREEMPT_WAIT_S, metavar="S",
+                   help="a waiter that waited this long stops a running --preemptible job and the job is requeued "
+                        "(env GPUWR_PREEMPT_WAIT_S, default 600)")
+    p.add_argument("--low-use-s", type=float, default=config.LOW_USE_S, metavar="S",
+                   help="an exclusive job under %d%% GPU busy this long while others wait becomes shared "
+                        "(env GPUWR_LOW_USE_S, default 300)" % config.LOW_USE_BUSY_PCT)
     return p
 
 
@@ -1837,6 +2008,7 @@ def main(argv: list[str] | None = None) -> int:
                     idle_flag_s=args.idle_flag_min * 60,
                     cpu_reserve_threads=args.cpu_reserve_threads,
                     cpu_reserve_gb=args.cpu_reserve_gb,
+                    preempt_wait_s=args.preempt_wait, low_use_s=args.low_use_s,
                     state_path=Path(args.state_json) if args.state_json else config.default_state_json())
     try:
         asyncio.run(daemon.run_forever())

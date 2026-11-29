@@ -89,6 +89,29 @@ On start the daemon inspects every job in `starting|running|reclaiming`:
   histogram fit check; deadline boost; dependencies (`after` / `after-success`);
   thermal hold; on-idle hook; dry-run admission.
 
+### Robust scheduling (0.7.0)
+
+- **`gpu-wait set JOB`** (`op: set`): `--shared/--no-shared`, `--preemptible/--no-preemptible`, `--priority`, `--vram`
+  on a waiting job; only shared/preemptible on a running job (`--shared` first raises its declared VRAM to the measured
+  peak). Persisted in the spec (`db.update_spec`), logged as an event, read by the next admission pass.
+- **Kill-and-requeue preemption** (`_preempt_for_waiter`, runs when nothing can be admitted): a waiter that waited
+  over `PREEMPT_WAIT_S` (600 s; `--preempt-wait`, env `GPUWR_PREEMPT_WAIT_S`) stops running `--preemptible` jobs when
+  that lets it start. Qualifying waiters: any non-shared one, or a shared one whose effective priority beats the
+  victim's base priority. The victim gets `end_state=waiting`, SIGTERM, grace, SIGKILL on its group (`_kill`); after
+  reclaim `_requeue` puts the SAME row back to `waiting` (same id and spec, `submitted_at` reset, `preemptions` + 1),
+  so its `gpu-wait run`/`wait` keeps blocking and it restarts later. The waiter is `_owed` the slot (boost) so the
+  victim cannot retake it. Never victims: pinned (timed/exclusive), SIGSTOPped, `MAX_PREEMPTIONS` (3) times preempted.
+  The older SIGSTOP/SIGCONT pause for a priority>=90 arrival (`_try_preempt`) stays and runs first. Cancel wins over
+  a pending requeue. Jobs must skip finished outputs: a preempted run restarts from the top.
+- **Low-use downgrade** (`_downgrade_low_use`): a running non-shared job under `LOW_USE_BUSY_PCT` (40 %) GPU busy for
+  `LOW_USE_S` (300 s; `--low-use-s`, env `GPUWR_LOW_USE_S`) while jobs wait becomes shared, declared VRAM raised to
+  its measured peak. A job is pinned (never downgraded, never preempted) when `exclusive` or `timed` is set, its
+  label contains `timed`/`exclusive`, or its env has `GPUWR_EXCLUSIVE=1`.
+- **`--exclusive`** (`GPU_WAIT_EXCLUSIVE=1` in the caller's env does the same): `exclusive` + `timed` in the spec; the
+  daemon refuses it together with `--shared` or `--preemptible`. Nothing joins it (a non-shared job is never joined,
+  `timed` blocks small joiners and cpu-room jobs); it may still start beside shared residents like any non-shared job.
+- `gpu-wait list` shows a `FLG` column: `S` shared, `P` preemptible, `X` exclusive/timed.
+
 ## Runner
 
 `subprocess.Popen(cmd, start_new_session=True)` → fresh process group

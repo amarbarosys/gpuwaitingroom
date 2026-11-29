@@ -65,6 +65,7 @@ _JOB_COLUMNS = {
     "run_dir", "end_state", "fingerprint", "peak_vram_gb", "wall_s",
     "cause", "mean_busy_pct", "idle_s", "cpu_s", "peak_rss_gb", "energy_wh",
     "lact_profile", "sclk_max_mhz", "mclk_max_mhz", "power_cap_w",
+    "submitted_at", "preemptions",
 }
 
 # Columns added after the first release: (name, type). Older databases get
@@ -72,7 +73,8 @@ _JOB_COLUMNS = {
 _ADDED_COLUMNS = (("cause", "TEXT"), ("mean_busy_pct", "REAL"), ("idle_s", "REAL"),
                   ("cpu_s", "REAL"), ("peak_rss_gb", "REAL"), ("energy_wh", "REAL"),
                   ("lact_profile", "TEXT"), ("sclk_max_mhz", "INTEGER"),
-                  ("mclk_max_mhz", "INTEGER"), ("power_cap_w", "REAL"))
+                  ("mclk_max_mhz", "INTEGER"), ("power_cap_w", "REAL"),
+                  ("preemptions", "INTEGER"))
 
 _ID_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -151,6 +153,12 @@ class DB:
         sets = ", ".join(f"{c} = ?" for c in fields)
         self.conn.execute(f"UPDATE jobs SET {sets} WHERE id = ?",
                           (*fields.values(), job_id))
+        self.conn.commit()
+
+    def update_spec(self, job_id: str, spec: JobSpec) -> None:
+        """Persist an edited spec; the priority column follows spec.priority."""
+        self.conn.execute("UPDATE jobs SET spec = ?, priority = ? WHERE id = ?",
+                          (json.dumps(spec.to_dict()), spec.priority, job_id))
         self.conn.commit()
 
     def get_job(self, job_id: str) -> Job | None:
@@ -260,6 +268,7 @@ class DB:
             sclk_max_mhz=row["sclk_max_mhz"],
             mclk_max_mhz=row["mclk_max_mhz"],
             power_cap_w=row["power_cap_w"],
+            preemptions=row["preemptions"],
         )
 
     @staticmethod

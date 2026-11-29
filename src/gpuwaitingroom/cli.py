@@ -93,6 +93,8 @@ def _build_spec(args: argparse.Namespace) -> dict:
         spec["shared"] = True
     if getattr(args, "timed", False):
         spec["timed"] = True
+    if getattr(args, "exclusive", False) or os.environ.get("GPU_WAIT_EXCLUSIVE") == "1":
+        spec["exclusive"] = spec["timed"] = True
     if args.deadline is not None:
         spec["deadline"] = args.deadline
     if args.after:
@@ -183,6 +185,10 @@ def _add_submit_args(sp: argparse.ArgumentParser, room: str) -> None:
                     help="co-run with other --shared jobs when declared VRAM fits (residents, leases)")
     sp.add_argument("--timed", action="store_true",
                     help="gpu job whose timing reads the host (per-token syncs): cpu-room jobs wait while it runs")
+    sp.add_argument("--exclusive", action="store_true",
+                    help="timed stint that needs the whole card for its full length: implies --timed; nothing joins it, "
+                         "the daemon never preempts or downgrades it; cannot combine with --shared or --preemptible "
+                         "(env GPU_WAIT_EXCLUSIVE=1 does the same)")
     sp.add_argument("--deadline", type=float, default=None)
     sp.add_argument("--after", default=None)
     sp.add_argument("--after-success", action="store_true")
@@ -236,6 +242,20 @@ def build_parser(prog: str = "gpu-wait", room: str = "gpu") -> argparse.Argument
         sp = sub.add_parser(name, help="hold one waiting job back from admission / let it compete again (until the daemon restarts)")
         sp.add_argument("job_id")
         sp.add_argument("--json", action="store_true")
+
+    sp = sub.add_parser("set", help="change flags of a waiting job (or --shared/--preemptible of a running one)",
+                        description="Change a job in place; the next admission pass honours it. A waiting job takes "
+                                    "every flag; a running job only --shared and --preemptible (--shared raises its "
+                                    "declared VRAM to the measured peak). Logged as a job event.")
+    sp.add_argument("job_id")
+    sp.add_argument("--shared", action=argparse.BooleanOptionalAction, default=None,
+                    help="may co-run with other shared jobs when declared VRAM fits")
+    sp.add_argument("--preemptible", action=argparse.BooleanOptionalAction, default=None,
+                    help="the daemon may stop it (SIGTERM) for a waiter and requeue it")
+    sp.add_argument("--priority", type=int, default=None, help="base priority 0..100 (waiting job only)")
+    sp.add_argument("--vram", type=float, default=None, metavar="GB",
+                    help="declared VRAM in GB (waiting job only)")
+    sp.add_argument("--json", action="store_true")
 
     sp = sub.add_parser("wait")
     sp.add_argument("job_id")
@@ -398,6 +418,7 @@ def cmd_status(client: Client, args: argparse.Namespace) -> int:
     print(f"id:        {job['id']}")
     print(f"state:     {job['state']} ({job['room']} room)")
     print(f"priority:  {job['priority']} -> {job['effective_priority']}")
+    print(f"flags:     {flags(job)}" + (f" (preempted {job['preemptions']}x)" if job.get("preemptions") else ""))
     print(f"title:     {job['title']}")
     if job.get("from"):
         print(f"from:      {job['from']}")
@@ -470,8 +491,8 @@ def cmd_list(client: Client, args: argparse.Namespace) -> int:
     if not jobs:
         print("(no jobs)")
         return 0
-    print(f"{'POS':>4} {'ID':<12} {'ROOM':<4} {'STATE':<16} {'PRIO':>9} {'AGE':>8} "
-          f"{'RAM GB':>9} {'TITLE':<32} FROM")
+    print(f"{'POS':>4} {'ID':<12} {'ROOM':<4} {'STATE':<16} {'PRIO':>9} {'FLG':<3} {'AGE':>8} "
+          f"{'RAM GB':>9} {'TITLE':<32} FROM  (FLG: S shared, P preemptible, X exclusive)")
     for j in jobs:
         pos = j["queue_position"]
         prio = f"{j['priority']}->{j['effective_priority']}"
@@ -480,7 +501,7 @@ def cmd_list(client: Client, args: argparse.Namespace) -> int:
         if j.get("override"):
             where += f" [override: {j['override']}]"
         print(f"{pos if pos is not None else '-':>4} {j['id']:<12} {j['room']:<4} "
-              f"{state:<16} {prio:>9} {fmt_age(j['submitted_at']):>8} "
+              f"{state:<16} {prio:>9} {flags(j):<3} {fmt_age(j['submitted_at']):>8} "
               f"{fmt_job_ram(j):>9} {j['title'][:32]:<32} {where}")
     return 0
 
@@ -556,6 +577,24 @@ def cmd_logs(client: Client, socket_path, args: argparse.Namespace) -> int:
 def cmd_defer(client: Client, args: argparse.Namespace) -> int:
     resp = client.request(args.command, job_id=args.job_id, client=os.environ.get("GPUWR_CLIENT", "cli"))
     print(json.dumps(resp, indent=2) if args.json else ("deferred" if resp["deferred"] else "resumed"))
+    return 0
+
+
+def flags(j: dict) -> str:
+    """Compact flag column: S shared, P preemptible, X exclusive/timed; "-" for none."""
+    return "".join(c for c, k in (("S", "shared"), ("P", "preemptible"), ("X", "exclusive")) if j.get(k)) or "-"
+
+
+def cmd_set(client: Client, args: argparse.Namespace) -> int:
+    req = {k: getattr(args, k) for k in ("shared", "preemptible", "priority", "vram") if getattr(args, k) is not None}
+    if not req:
+        print("gpu-wait set: nothing to set; give --shared/--no-shared, --preemptible/--no-preemptible, "
+              "--priority or --vram", file=sys.stderr)
+        return 2
+    resp = client.request("set", job_id=args.job_id, client=os.environ.get("GPUWR_CLIENT", "cli"), **req)
+    j = resp["job"]
+    print(json.dumps(resp, indent=2) if args.json else
+          f"{j['id']} {j['state']} flags {flags(j)} priority {j['priority']} vram {j['estimated_vram_gb']}")
     return 0
 
 
@@ -746,6 +785,8 @@ def main(argv: list[str] | None = None, prog: str = "gpu-wait", room: str = "gpu
             return cmd_cancel(client, args)
         if args.command in ("defer", "resume"):
             return cmd_defer(client, args)
+        if args.command == "set":
+            return cmd_set(client, args)
         if args.command == "wait":
             return cmd_wait(client, args)
         if args.command == "version":

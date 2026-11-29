@@ -33,6 +33,7 @@ gpu-wait status <id>                                            # state, priorit
 gpu-wait list [--all]                                           # queue table (default: waiting/running/reclaiming)
 gpu-wait logs <id> [-f]                                         # tail or follow stdout/stderr
 gpu-wait cancel <id>                                             # cancel waiting or kill running
+gpu-wait set <id> [--shared|--no-shared] [--preemptible|--no-preemptible] [--priority N] [--vram GB]   # edit a waiting job (running: shared/preemptible only)
 gpu-wait wait <id>                                               # block until terminal, print result
 gpu-wait gpu                                                     # telemetry snapshot
 gpu-wait stats [--days 7] [--limit 20]                          # who used the GPU: per-command runs, wall, VRAM, queue wait
@@ -47,13 +48,15 @@ command directly instead of re-queueing.
 ### Submit flags
 
 `--priority N` `--vram GB` `--timeout S` `--cwd DIR` `--env K=V` (repeatable)
-`--preemptible` `--deadline TS` `--after ID` `--after-success` `--cois-task ID`
+`--preemptible` (the daemon stops it after a waiter waited 10 min and requeues it: make it resumable)
+`--exclusive` (timed stint, never preempted, downgraded or joined; not with `--shared`/`--preemptible`)
+`--deadline TS` `--after ID` `--after-success` `--cois-task ID`
 `--dry-run` (submit only), plus `-- <cmd> ...`.
 
 ## Daemon flags (`gpu-waitd`)
 
 `--db PATH` `--socket PATH` `--runs DIR` `--tick S` `--strict-reclaim`
-`--reclaim-timeout S` `--thermal-max-c C` `--on-idle CMD` `--state-json PATH`.
+`--reclaim-timeout S` `--thermal-max-c C` `--on-idle CMD` `--state-json PATH` `--preempt-wait S` `--low-use-s S`.
 
 ## Env overrides
 

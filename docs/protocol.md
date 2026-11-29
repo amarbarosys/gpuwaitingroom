@@ -50,6 +50,16 @@ Request: `{"op": "submit", "spec": {...}}`.
 
 Response: `{"ok": true, "job_id": "...", "state": "waiting"}`.
 
+`spec` also takes `exclusive` (bool, with `timed`: a timed stint nothing joins, stops or downgrades; refused together
+with `shared` or `preemptible`). The job payload carries `shared`, `preemptible`, `exclusive` and `preemptions`.
+
+## `set`
+
+Request: `{"op": "set", "job_id": "...", "shared"?: bool, "preemptible"?: bool, "priority"?: int, "vram"?: float, "client"?: str}`.
+At least one field. A waiting job takes all four; a running job (kind job) only `shared` and `preemptible`; any other
+state is refused. Persisted in the spec, logged as an event, honoured by the next admission pass.
+Response: `{"ok": true, "job": {...payload}}`.
+
 ## `status`
 
 Request: `{"op": "status", "job_id": "..."}`.

@@ -76,6 +76,13 @@ DEFAULT_DECLARED_GB = 2.0  # was 8: an engine check holds 0.24 GB; 8 blocked pac
 MAX_ACTIVE_JOBS = int(os.environ.get("GPUWR_MAX_ACTIVE", "2"))
 # small-job join: a job predicted to end within SMALL_WALL_S that declares at most SMALL_VRAM_GB may start beside ANY
 # running job (shared or not) when the MEASURED free VRAM covers it plus SMALL_MARGIN_GB; never beside a --timed job
+# kill-and-requeue preemption: a waiter that has waited this long may stop a running --preemptible job (SIGTERM, grace,
+# SIGKILL); the stopped job goes back to waiting with its spec. After MAX_PREEMPTIONS it is left alone, so no thrash.
+PREEMPT_WAIT_S = float(os.environ.get("GPUWR_PREEMPT_WAIT_S", "600"))
+MAX_PREEMPTIONS = 3
+# low-use downgrade: an exclusive job under LOW_USE_BUSY_PCT % GPU busy for LOW_USE_S while others wait becomes shared
+LOW_USE_S = float(os.environ.get("GPUWR_LOW_USE_S", "300"))
+LOW_USE_BUSY_PCT = 40
 SMALL_WALL_S = 300.0
 SMALL_VRAM_GB = 4.0
 SMALL_MARGIN_GB = 2.0
