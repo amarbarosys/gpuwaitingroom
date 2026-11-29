@@ -62,6 +62,7 @@ class Daemon:
                  cpu_reserve_gb: float = config.CPU_RESERVE_GB,
                  alert_cfg: dict | None = None, notify=None,
                  preempt_wait_s: float = config.PREEMPT_WAIT_S,
+                 preempt_min_run_s: float = config.PREEMPT_MIN_RUN_S,
                  low_use_s: float = config.LOW_USE_S,
                  low_use_busy_pct: float = config.LOW_USE_BUSY_PCT):
         self.db_path = Path(db_path or config.default_db())
@@ -76,6 +77,7 @@ class Daemon:
         self.sample_interval_s = sample_interval_s
         self.idle_flag_s = idle_flag_s
         self.preempt_wait_s = preempt_wait_s
+        self.preempt_min_run_s = preempt_min_run_s
         self.low_use_s = low_use_s
         self.low_use_busy_pct = low_use_busy_pct
         # job_id -> monotonic start of the current stretch under low_use_busy_pct % GPU busy (memory only)
@@ -1417,23 +1419,23 @@ class Daemon:
                             boosts: dict[str, int]) -> bool:
         """Kill-and-requeue: a waiter that waited over preempt_wait_s may stop running --preemptible jobs.
 
-        Qualifies: any exclusive (non-shared) waiter, or a shared waiter whose effective priority beats the victim's
-        priority. Needs the stop to let the waiter start (the rest must admit it). The victim is SIGTERMed (grace, then
+        Qualifies: any exclusive (non-shared) waiter, or a shared waiter whose base priority is above the victim's
+        (aging does not count: equal-priority shared jobs would otherwise take turns throwing work away). Needs the stop to let the waiter start (the rest must admit it). The victim is SIGTERMed (grace, then
         SIGKILL on its group), marked preempted and put back to waiting with the same spec, so its owner's `wait`
         keeps blocking and it resumes later. Pinned (timed/exclusive) jobs, jobs preempted MAX_PREEMPTIONS times and
-        SIGSTOPped ones are never victims. Returns True when a stop was started."""
+        SIGSTOPped ones and jobs started under preempt_min_run_s ago are never victims. Returns True when a stop was started."""
         if (any(a.state != RUNNING or a.end_state is not None for a in active)
                 or self._thermal_hold_active()):
             return False
         pool = [a for a in active if a.kind == "job" and a.spec.preemptible and not a.spec.pinned()
-                and a.id not in self._preempted and (a.preemptions or 0) < config.MAX_PREEMPTIONS]
+                and a.id not in self._preempted and (a.preemptions or 0) < config.MAX_PREEMPTIONS
+                and now - (a.started_at or now) >= self.preempt_min_run_s]
         if not pool:
             return False
         for w in rank(waiting, now, boosts):
             if now - w.submitted_at < self.preempt_wait_s:
                 continue
-            w_eff = effective_priority(w, now) + boosts.get(w.id, 0)
-            cands = sorted((v for v in pool if not w.spec.shared or v.priority < w_eff),
+            cands = sorted((v for v in pool if not w.spec.shared or v.priority < w.priority),
                            key=lambda v: (v.priority, -(v.started_at or 0)))
             chosen: list[Job] = []
             for v in cands:
@@ -1991,9 +1993,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--preempt-wait", type=float, default=config.PREEMPT_WAIT_S, metavar="S",
                    help="a waiter that waited this long stops a running --preemptible job and the job is requeued "
                         "(env GPUWR_PREEMPT_WAIT_S, default 600)")
+    p.add_argument("--preempt-min-run", type=float, default=config.PREEMPT_MIN_RUN_S, metavar="S",
+                   help="a job that started less than this ago is never preempted (default 300)")
     p.add_argument("--low-use-s", type=float, default=config.LOW_USE_S, metavar="S",
-                   help="an exclusive job under %d%% GPU busy this long while others wait becomes shared "
-                        "(env GPUWR_LOW_USE_S, default 300)" % config.LOW_USE_BUSY_PCT)
+                   help=f"an exclusive job under {config.LOW_USE_BUSY_PCT}%% GPU busy this long while others wait "
+                        "becomes shared (env GPUWR_LOW_USE_S, default 300)")
     return p
 
 
@@ -2008,7 +2012,8 @@ def main(argv: list[str] | None = None) -> int:
                     idle_flag_s=args.idle_flag_min * 60,
                     cpu_reserve_threads=args.cpu_reserve_threads,
                     cpu_reserve_gb=args.cpu_reserve_gb,
-                    preempt_wait_s=args.preempt_wait, low_use_s=args.low_use_s,
+                    preempt_wait_s=args.preempt_wait,
+                    preempt_min_run_s=args.preempt_min_run, low_use_s=args.low_use_s,
                     state_path=Path(args.state_json) if args.state_json else config.default_state_json())
     try:
         asyncio.run(daemon.run_forever())

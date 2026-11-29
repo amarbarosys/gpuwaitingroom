@@ -14,6 +14,7 @@ from test_extras import boot, make_fake_card, run, wait_state, wait_terminal
 
 
 def _boot(tmp_path, monkeypatch, busy=5, **kw):
+    kw.setdefault("preempt_min_run_s", 0.0)
     monkeypatch.setattr(telemetry, "kfd_holder_pids", lambda *a, **k: set())
     device = make_fake_card(tmp_path, vram_total=25 * 1024**3, busy=busy)
     return boot(tmp_path, card_dir=str(device), sample_interval_s=0.02, **kw)
@@ -243,6 +244,40 @@ def test_cancel_after_preemption_cancels_instead_of_requeueing(tmp_path, monkeyp
         assert (await wait_terminal(c, a))["state"] == "cancelled"
         await d.stop()
     run(scenario())
+
+
+def test_a_freshly_started_job_is_not_a_victim(tmp_path, monkeypatch):
+    """Live 2026-11-29: a job admitted after a 12 min wait was stopped again 2 s later by another old waiter."""
+    async def scenario():
+        d, c = await _up(tmp_path, monkeypatch, preempt_wait_s=0.2, preempt_min_run_s=1.5)
+        a = await _submit(c, preemptible=True)
+        await wait_state(c, a, RUNNING)
+        await _submit(c)
+        await _stays(c, a, RUNNING, 1.0)  # waiter qualified long ago, victim has not run min_run yet
+        await wait_state(c, a, WAITING, timeout=8)  # then it may be stopped
+        await d.stop()
+    run(scenario())
+
+
+def test_equal_priority_shared_waiter_does_not_preempt(tmp_path, monkeypatch):
+    """Aging must not turn equal-priority shared jobs into a round robin that throws work away."""
+    async def scenario():
+        d, c = await _up(tmp_path, monkeypatch, preempt_wait_s=0.2)
+        a = await _submit(c, preemptible=True, priority=10)
+        await wait_state(c, a, RUNNING)
+        w = await _submit(c, shared=True, estimated_vram_gb=1.0, priority=10)
+        d.db.update_job(w, submitted_at=time.time() - 3000)  # aged: effective priority 10 + 50
+        await _stays(c, a, RUNNING, 1.0)
+        assert (await _status(c, w))["job"]["state"] == WAITING
+        await d.stop()
+    run(scenario())
+
+
+def test_daemon_parser_builds_and_helps(capsys):
+    from gpuwaitingroom import daemon
+    with pytest.raises(SystemExit) as e:
+        daemon.main(["--help"])
+    assert e.value.code == 0 and "--preempt-wait" in capsys.readouterr().out
 
 
 # ---- 3. low-use downgrade ----------------------------------------------------------

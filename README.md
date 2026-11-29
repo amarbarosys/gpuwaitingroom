@@ -67,7 +67,7 @@ command directly instead of re-queueing.
 ## Daemon flags (`gpu-waitd`)
 
 `--db PATH` `--socket PATH` `--runs DIR` `--tick S` `--strict-reclaim`
-`--reclaim-timeout S` `--thermal-max-c C` `--on-idle CMD` `--state-json PATH` `--preempt-wait S` `--low-use-s S`.
+`--reclaim-timeout S` `--thermal-max-c C` `--on-idle CMD` `--state-json PATH` `--preempt-wait S` `--preempt-min-run S` `--low-use-s S`.
 
 ## Env overrides
 

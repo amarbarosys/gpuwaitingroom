@@ -96,11 +96,11 @@ On start the daemon inspects every job in `starting|running|reclaiming`:
   peak). Persisted in the spec (`db.update_spec`), logged as an event, read by the next admission pass.
 - **Kill-and-requeue preemption** (`_preempt_for_waiter`, runs when nothing can be admitted): a waiter that waited
   over `PREEMPT_WAIT_S` (600 s; `--preempt-wait`, env `GPUWR_PREEMPT_WAIT_S`) stops running `--preemptible` jobs when
-  that lets it start. Qualifying waiters: any non-shared one, or a shared one whose effective priority beats the
-  victim's base priority. The victim gets `end_state=waiting`, SIGTERM, grace, SIGKILL on its group (`_kill`); after
+  that lets it start. Qualifying waiters: any non-shared one, or a shared one whose base priority is above the
+  victim's (aging does not count, or equal-priority jobs would take turns throwing work away). The victim gets `end_state=waiting`, SIGTERM, grace, SIGKILL on its group (`_kill`); after
   reclaim `_requeue` puts the SAME row back to `waiting` (same id and spec, `submitted_at` reset, `preemptions` + 1),
   so its `gpu-wait run`/`wait` keeps blocking and it restarts later. The waiter is `_owed` the slot (boost) so the
-  victim cannot retake it. Never victims: pinned (timed/exclusive), SIGSTOPped, `MAX_PREEMPTIONS` (3) times preempted.
+  victim cannot retake it. Never victims: pinned (timed/exclusive), SIGSTOPped, started under `PREEMPT_MIN_RUN_S` (300 s, `--preempt-min-run`) ago, `MAX_PREEMPTIONS` (3) times preempted.
   The older SIGSTOP/SIGCONT pause for a priority>=90 arrival (`_try_preempt`) stays and runs first. Cancel wins over
   a pending requeue. Jobs must skip finished outputs: a preempted run restarts from the top.
 - **Low-use downgrade** (`_downgrade_low_use`): a running non-shared job under `LOW_USE_BUSY_PCT` (40 %) GPU busy for
