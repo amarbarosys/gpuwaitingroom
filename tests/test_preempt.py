@@ -314,3 +314,26 @@ def test_jobspec_pinned_markers():
     assert JobSpec(cmd=["x"], label="a timed run").pinned()
     assert JobSpec(cmd=["x"], env={"GPUWR_EXCLUSIVE": "1"}).pinned()
     assert not JobSpec(cmd=["x"]).pinned()
+
+
+def test_cli_set_and_list_end_to_end(tmp_path, monkeypatch, capsys):
+    """The way a user meets it: `gpu-wait set` and `gpu-wait list` against a live daemon."""
+    monkeypatch.setenv("GPUWR_SOCKET", str(tmp_path / "gw.sock"))
+
+    async def scenario():
+        d, c = await _up(tmp_path, monkeypatch)
+        a = await _submit(c)
+        await wait_state(c, a, RUNNING)
+        w = await _submit(c)
+        assert await asyncio.to_thread(cli.main, ["set", w, "--shared", "--preemptible", "--vram", "2"]) == 0
+        assert "flags SP" in capsys.readouterr().out
+        assert await asyncio.to_thread(cli.main, ["set", w]) == 2
+        assert await asyncio.to_thread(cli.main, ["set", w, "--priority", "999"]) == 1
+        assert "priority out of range" in capsys.readouterr().err
+        assert await asyncio.to_thread(cli.main, ["list"]) == 0
+        out = capsys.readouterr().out
+        assert "FLG" in out and any(line.split()[1] == w and " SP " in line for line in out.splitlines()[1:])
+        assert await asyncio.to_thread(cli.main, ["status", w]) == 0
+        assert "flags:     SP" in capsys.readouterr().out
+        await d.stop()
+    run(scenario())

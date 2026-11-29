@@ -1,6 +1,6 @@
 [project]
 name = "gpuwaitingroom"
-version = "0.6.0"
+version = "0.7.0"
 description = "Local GPU resource manager: unified admission queue for the RX 7900 XTX"
 requires-python = ">=3.11"
 dependencies = []

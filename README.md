@@ -7,6 +7,17 @@ job racing for VRAM directly. See `Plan.md` for the design and
 
 Python stdlib only at runtime; `pytest` is the only dev dependency.
 
+## Capabilities
+
+| Capability | Command |
+|---|---|
+| Queue a job and stream it | `gpu-wait run --timeout S -- CMD` |
+| Edit a waiting job's flags in place | `gpu-wait set JOB --shared --preemptible --priority N --vram GB` |
+| Preemption by kill and requeue after a 10 min wait | `gpu-waitd --preempt-wait S` |
+| Low-use exclusive job becomes shared | `gpu-waitd --low-use-s S` |
+| Keep the whole card for a timed stint | `gpu-wait run --exclusive --timeout S -- CMD` |
+| Queue view with S/P/X flags | `gpu-wait list` |
+
 ## Install
 
 ```sh
