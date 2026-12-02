@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(state, priority, submitted_at);
 CREATE INDEX IF NOT EXISTS jobs_fingerprint ON jobs(fingerprint, ended_at);
+CREATE INDEX IF NOT EXISTS jobs_submitted ON jobs(submitted_at);
 CREATE INDEX IF NOT EXISTS events_job ON events(job_id, id);
 CREATE TABLE IF NOT EXISTS hold (
   id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -119,6 +120,8 @@ class DB:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
+        # sorts stay in RAM: a full-history ORDER BY spilled 36 MB to /var/tmp per call
+        self.conn.execute("PRAGMA temp_store=MEMORY")
         self.conn.executescript(_SCHEMA)
         have = {r["name"] for r in self.conn.execute("PRAGMA table_info(jobs)")}
         for name, typ in _ADDED_COLUMNS:

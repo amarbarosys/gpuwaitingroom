@@ -468,8 +468,9 @@ def cmd_status(client: Client, args: argparse.Namespace) -> int:
 
 def cmd_list(client: Client, args: argparse.Namespace) -> int:
     req = {"state": args.state} if args.state else {}
-    if not (args.state or args.all or args.json or args.recent is not None):
-        req["state"] = list(DEFAULT_LIST_STATES)  # the table shows only these: skip the history
+    if not (args.state or args.all or args.recent is not None):
+        # table and --json show only live rows: skip the history (--all for it)
+        req["state"] = list(DEFAULT_LIST_STATES)
     if args.room != "all":
         req["room"] = args.room
     resp = client.request("list", **req)
