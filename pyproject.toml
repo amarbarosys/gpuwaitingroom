@@ -1,9 +1,17 @@
 [project]
 name = "gpuwaitingroom"
-version = "0.7.0"
+version = "0.7.1"
 description = "Local GPU resource manager: unified admission queue for the RX 7900 XTX"
+license = {text = "Apache-2.0"}
+readme = "README.md"
+authors = [{name = "AMARBARO - amarbaro.org labs", email = "dev@amarbaro.org"}]
+keywords = ["gpu", "amd", "rocm", "scheduler", "queue", "vram"]
 requires-python = ">=3.11"
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/amarbarosys/gpuwaitingroom"
+Repository = "https://github.com/amarbarosys/gpuwaitingroom"
 
 [project.scripts]
 gpu-wait = "gpuwaitingroom.cli:main"
