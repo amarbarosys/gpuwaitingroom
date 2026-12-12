@@ -212,6 +212,34 @@ class TestLifecycle:
         run(scenario())
 
 
+    def test_stop_without_server_close_clients(self, tmp_path):
+        """stop() must work where asyncio.Server has no close_clients (pre-3.14)."""
+        async def scenario():
+            d = boot(tmp_path)
+            await d.start()
+            inner = d._server
+
+            class LegacyServer:
+                def __init__(self, server):
+                    self._server = server
+                    self.closed = False
+
+                def close(self):
+                    self.closed = True
+                    self._server.close()
+
+                async def wait_closed(self):
+                    await self._server.wait_closed()
+
+            legacy = LegacyServer(inner)
+            d._server = legacy
+            await d.stop()
+            assert legacy.closed
+            assert d._server is None
+
+        run(scenario())
+
+
 class TestRecovery:
     def test_reattach_after_daemon_restart(self, tmp_path):
         async def scenario():

@@ -87,6 +87,7 @@ class Daemon:
         self.db: DB | None = None
         self._lock_fd: int | None = None
         self._server = None
+        self._client_writers: set[asyncio.StreamWriter] = set()
         self._tick_task: asyncio.Task | None = None
         self._stopping = asyncio.Event()
         self._stopped = asyncio.Event()
@@ -766,8 +767,15 @@ class Daemon:
         if self._server is not None:
             self._server.close()
             # long-lived `wait`/`logs` streams (resident wrappers) would block
-            # wait_closed forever; drop them, clients reconnect
-            self._server.close_clients()
+            # wait_closed forever; drop them, clients reconnect.
+            # Server.close_clients() exists only on Python 3.14+; older
+            # versions close the tracked client writers instead.
+            close_clients = getattr(self._server, "close_clients", None)
+            if close_clients is not None:
+                close_clients()
+            else:
+                for writer in list(self._client_writers):
+                    writer.close()
             await self._server.wait_closed()
             self._server = None
         if self._tick_task is not None:
@@ -790,6 +798,7 @@ class Daemon:
         self._stopped.set()
 
     async def _accept(self, reader, writer):
+        self._client_writers.add(writer)
         try:
             while True:
                 line = await reader.readline()
@@ -801,6 +810,7 @@ class Daemon:
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
         finally:
+            self._client_writers.discard(writer)
             writer.close()
             try:
                 await writer.wait_closed()
