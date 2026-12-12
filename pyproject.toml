@@ -1,6 +1,6 @@
 [project]
 name = "gpuwaitingroom"
-version = "0.7.1"
+version = "0.7.2"
 description = "Local GPU resource manager: unified admission queue for the RX 7900 XTX"
 license = {text = "Apache-2.0"}
 readme = "README.md"
