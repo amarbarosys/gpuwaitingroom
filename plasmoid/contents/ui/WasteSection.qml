@@ -10,7 +10,7 @@ import org.kde.plasma.components 3.0 as PlasmaComponents3
 ColumnLayout {
     id: wasteSection
 
-    property string gpuWait: "$HOME/.local/bin/gpu-wait"
+    property string gpuWait: "gpu-wait"
     property var stats: null
     property string error: ""
 

@@ -17,7 +17,7 @@ Rectangle {
     property bool running: false
     property int position: 0
     property real now: Date.now() / 1000
-    property string gpuWait: "$HOME/.local/bin/gpu-wait"
+    property string gpuWait: "gpu-wait"
     property bool expanded: false  // this card's own toggle
     property bool showAll: false   // widget-wide "All details"
     readonly property bool open: showAll !== expanded
