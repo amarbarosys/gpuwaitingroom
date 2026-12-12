@@ -104,6 +104,10 @@ Every job also gets `GPU_WAITING_ROOM_JOB=<job_id>`,
 uv run pytest -q
 ```
 
+## Agent skill
+
+Agents that drive GPU jobs should read `skills/gpuwaitingroom/SKILL.md` (copy or symlink it into your skills directory): when to queue, install from a clone, the flags that matter, and queue semantics in one page.
+
 ## License
 
 Apache-2.0. See `LICENSE` and `NOTICE`.
