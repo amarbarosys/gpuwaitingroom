@@ -2,8 +2,8 @@
 
 Local GPU resource manager for the AMD Radeon RX 7900 XTX (RDNA3 / `gfx1100`, 24 GB).
 AI agents, ComfyUI, batch pipelines and interactive workloads submit jobs to one
-unified queue instead of competing for VRAM directly. See `Plan.md` for the goals
-and `docs/protocol.md` for the wire contract.
+unified queue instead of competing for VRAM directly. See `docs/protocol.md`
+for the wire contract.
 
 ## Design spine
 
@@ -85,7 +85,7 @@ On start the daemon inspects every job in `starting|running|reclaiming`:
   Highest runs first; ties → older job. A priority-0 job overtakes a steady
   stream of priority-49 jobs after ~50 minutes (starvation resolution).
 - `pick_next()` admits only when nothing is `starting|running|reclaiming`.
-- Extras (each a daemon concern, see Plan 2b): preemptible SIGSTOP/SIGCONT with a
+- Extras (each a daemon concern): preemptible SIGSTOP/SIGCONT with a
   histogram fit check; deadline boost; dependencies (`after` / `after-success`);
   thermal hold; on-idle hook; dry-run admission.
 
@@ -136,7 +136,7 @@ SIGKILL → confirm nothing in `/proc/*/stat` carries the pgid (poll 5 s).
   smaller, an `admitted_with_deficit` event is recorded and the job proceeds —
   informational until Phase 5 concurrency reads the history.
 
-## Leases (Phase 3, warm services)
+## Leases (warm services)
 
 A `kind: lease` job occupies the slot without spawning a process. The holder
 (adapter) heartbeats; the daemon revokes when heartbeats lapse past `ttl` or the
@@ -144,11 +144,12 @@ timeout expires. Revoke/release POST `/free` (`unload_models`, `free_memory`) to
 ComfyUI-style targets (port 8188) before the reclaim check. `gpu-wait comfy run
 workflow.json` acquires a lease, submits `/prompt`, polls `/history`, releases.
 
-## Agent hook (Phase 4)
+## Agent hook (optional)
 
 `--cois-task ID` on submit: the daemon shells out to `cois task heartbeat` on
 state changes and `cois task complete` on terminal states; the job's `result.json`
-path is registered as the task artifact.
+path is registered as the task artifact. The `cois` binary is optional: if it is
+not installed, the failure is logged and the job is unaffected.
 
 ## Deferred
 

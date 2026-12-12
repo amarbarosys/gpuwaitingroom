@@ -45,7 +45,7 @@ Request: `{"op": "submit", "spec": {...}}`.
 | `deadline` | `float` (epoch s) | effective priority jumps +10000 once time left <= predicted wall |
 | `after` | `str` (job id) | wait until this job is terminal |
 | `after_success` | `bool` | with `after`, fail this job if the parent didn't succeed |
-| `cois_task` | `str` | CoiOS Ring-2 task id; heartbeated/completed automatically |
+| `cois_task` | `str` | optional external task id; the daemon runs `cois task heartbeat/complete` for it (missing binary is logged and ignored) |
 | `lease_holder` / `target_service` / `heartbeat_ttl_s` | | lease fields (kind `lease`) |
 
 Response: `{"ok": true, "job_id": "...", "state": "waiting"}`.

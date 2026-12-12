@@ -2,8 +2,8 @@
 
 Local GPU resource manager for the AMD Radeon RX 7900 XTX (RDNA3 / `gfx1100`,
 24 GB). One admission queue instead of every AI agent, ComfyUI run, or batch
-job racing for VRAM directly. See `Plan.md` for the design and
-`docs/architecture.md` / `docs/protocol.md` for current truth.
+job racing for VRAM directly. See `docs/architecture.md` for the design and
+`docs/protocol.md` for the wire contract.
 
 Python stdlib only at runtime; `pytest` is the only dev dependency.
 
@@ -18,11 +18,21 @@ Python stdlib only at runtime; `pytest` is the only dev dependency.
 | Keep the whole card for a timed stint | `gpu-wait run --exclusive --timeout S -- CMD` |
 | Queue view with S/P/X flags | `gpu-wait list` |
 
+## Requirements
+
+- Linux with an AMD GPU exposed through sysfs (the daemon auto-detects the first
+  `/sys/class/drm/card*/device/` with more than 8 GiB VRAM; developed on the
+  Radeon RX 7900 XTX, RDNA3 / `gfx1100`, 24 GB)
+- Python 3.11+ and [uv](https://docs.astral.sh/uv/)
+- Optional: KDE Plasma 6 for the panel widget (`plasmoid/`)
+
 ## Install
 
 ```sh
 uv tool install .                                  # gpu-wait, gpu-waitd -> ~/.local/bin
-systemctl --user enable --now gpu-waitd            # user unit, autostarts the daemon
+mkdir -p ~/.config/systemd/user
+cp systemd/gpu-waitd.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now gpu-waitd
 kpackagetool6 -t Plasma/Applet -i plasmoid/         # org.amarbaro.gpuwaitingroom panel widget
 ```
 
@@ -49,6 +59,12 @@ gpu-wait wait <id>                                               # block until t
 gpu-wait gpu                                                     # telemetry snapshot
 gpu-wait stats [--days 7] [--limit 20]                          # who used the GPU: per-command runs, wall, VRAM, queue wait
 gpu-wait submit --dry-run --priority 90 -- python train.py       # predicted queue position/start/VRAM, submits nothing
+gpu-wait progress 3/10 [--note TEXT]                              # inside a job: report how far along it is
+gpu-wait defer JOB / gpu-wait resume JOB                          # hold a waiting job back / let it compete again
+gpu-wait hold [--room gpu|cpu|all] REASON                         # refuse new submissions until released
+gpu-wait release [--room gpu|cpu|all]                             # clear an active hold
+gpu-wait cpu                                                      # CPU room snapshot
+gpu-wait version                                                  # client + daemon version
 ```
 
 Every subcommand takes `--json` for machine-readable output. `gpu-wait run`
@@ -87,6 +103,10 @@ Every job also gets `GPU_WAITING_ROOM_JOB=<job_id>`,
 ```sh
 uv run pytest -q
 ```
+
+## License
+
+Apache-2.0. See `LICENSE` and `NOTICE`.
 
 ## Shared jobs: residents, leases, concurrency
 
