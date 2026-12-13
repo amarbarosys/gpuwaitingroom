@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 
 _GPU_FD_MARKERS = ("/dev/dri/", "/dev/kfd")
+# a pid seen without a GPU fd is re-checked this often when scan() gets an fd_cache
+GPU_FD_RECHECK_S = 10.0
 
 _DESKTOP_COMMS = frozenset(
     {"plasmashell", "kwin", "kwin_wayland", "Xwayland", "kded", "kded6", "systemsettings", "ksmserver"}
@@ -145,6 +148,8 @@ def _gpu_memory_kib(proc_dir: str, pid_entry: str, seen: set, pdev: str | None) 
                 text = f.read()
         except OSError:
             continue
+        if "drm-" not in text:  # most fds of a GPU process are not DRM clients: skip the parse
+            continue
         client_pdev, client_id, v = _client_memory(text, "vram")
         if pdev is not None and client_pdev is not None and client_pdev != pdev:
             continue
@@ -157,12 +162,16 @@ def _gpu_memory_kib(proc_dir: str, pid_entry: str, seen: set, pdev: str | None) 
     return vram, gtt
 
 
-def scan(proc_root: str = "/proc", pdev: str | None = None) -> list[ProcInfo]:
+def scan(proc_root: str = "/proc", pdev: str | None = None,
+         fd_cache: dict[int, tuple[float, bool]] | None = None) -> list[ProcInfo]:
     """Scan proc_root for processes holding VRAM via DRM fdinfo accounting.
 
     `pdev` (PCI address, e.g. "0000:03:00.0") limits the scan to one GPU.
     Cost guard: fdinfo is only read for pids that hold an open fd pointing at
     /dev/dri/* or /dev/kfd; fdinfo of non-GPU processes is skipped entirely.
+    `fd_cache` (pid -> (monotonic, holds GPU fd), kept by the caller across scans)
+    skips the fd walk of a pid found without a GPU fd for GPU_FD_RECHECK_S: the walk
+    readlinks every fd of every process and was most of the daemon's idle CPU.
     """
     results: list[ProcInfo] = []
     try:
@@ -171,8 +180,21 @@ def scan(proc_root: str = "/proc", pdev: str | None = None) -> list[ProcInfo]:
         return results
 
     seen: set = set()
+    now = time.monotonic()
+    if fd_cache is not None:
+        live = {int(e) for e in pid_entries}
+        for gone in [k for k in fd_cache if k not in live]:
+            del fd_cache[gone]
     for pid_entry in pid_entries:
-        if not _has_gpu_fd(proc_root, pid_entry):
+        if fd_cache is not None:
+            hit = fd_cache.get(int(pid_entry))
+            if hit is not None and not hit[1] and now - hit[0] < GPU_FD_RECHECK_S:
+                continue
+            has = _has_gpu_fd(proc_root, pid_entry)
+            fd_cache[int(pid_entry)] = (now, has)
+            if not has:
+                continue
+        elif not _has_gpu_fd(proc_root, pid_entry):
             continue
         vram_kib, gtt_kib = _gpu_memory_kib(proc_root, pid_entry, seen, pdev)
         if vram_kib <= 0:

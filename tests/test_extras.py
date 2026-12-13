@@ -193,8 +193,10 @@ class TestPreempt:
                 await asyncio.sleep(0.02)
 
             urgent = await client.request("submit", spec={
-                "cmd": ["true"], "priority": 95, "estimated_vram_gb": 10.0,
+                "cmd": ["sleep", "0.5"], "priority": 95, "estimated_vram_gb": 10.0,
                 "client": "test"})
+            # the urgent job must outlive the 20 ms polling below: with instant ticks, a job of
+            # ["true"] could stop and resume the long job between two looks (flaky under load)
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline and proc_state(pid) != "T":
                 await asyncio.sleep(0.02)

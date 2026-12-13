@@ -90,8 +90,13 @@ Request: `{"op": "logs", "job_id": "...", "follow": bool, "tail": int}`.
 Without `follow`: streams up to `tail` lines from `stdout.log`/`stderr.log`
 then `{"ok": true, "done": true}`. With `follow`: streams new lines as they
 arrive until the job goes terminal and both files are caught up, then
-`{"ok": true, "done": true}`. `{"ok": false, "error": "no log output yet"}`
-while the job has no `run_dir` yet (still queued) — the CLI retries.
+`{"ok": true, "done": true}`. A `follow` request for a job that is still queued
+blocks until the job is admitted, then streams as above; if the job ends without
+running (cancelled or failed while waiting) the stream is the single line
+`{"ok": true, "done": true, "state": <terminal state>}`. Without `follow`,
+`{"ok": false, "error": "no log output yet"}` while the job has no `run_dir`
+(still queued, or ended unrun). Older daemons answer a queued `follow` with that
+error too; the CLI then retries until the job is admitted or terminal.
 
 ## `gpu`
 

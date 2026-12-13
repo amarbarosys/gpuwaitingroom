@@ -1,9 +1,10 @@
 [Unit]
 Description=GPU Waiting Room scheduler daemon (RX 7900 XTX admission queue)
-After=default.target
 
 [Service]
-Type=simple
+# gpu-waitd sends READY=1 once its socket listens: units ordered After=gpu-waitd
+# (an inference server, say) start only then, with no ExecStartPost polling loop
+Type=notify
 ExecStart=%h/.local/bin/gpu-waitd
 Restart=on-failure
 RestartSec=2

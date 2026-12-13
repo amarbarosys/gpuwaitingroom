@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -89,6 +90,17 @@ class Daemon:
         self._server = None
         self._client_writers: set[asyncio.StreamWriter] = set()
         self._tick_task: asyncio.Task | None = None
+        # set to run the next tick now instead of after tick_s: a submit, cancel or
+        # release, a job leader's exit (pidfd), or a job entering reclaim
+        self._wake = asyncio.Event()
+        # pid -> pidfd watched on the loop for a job leader's exit
+        self._exit_fds: dict[int, int] = {}
+        # job_id -> Event set once the job has a run dir (admitted) or ended; `logs --follow` waits on it
+        self._started: dict[str, asyncio.Event] = {}
+        # job_id -> VRAM bytes its tagged processes hold (DRM fdinfo, last process scan)
+        self._fd_vram: dict[str, int] = {}
+        # pid -> (monotonic checked, holds a GPU fd) for the state.json process scan
+        self._gpu_fd_cache: dict[int, tuple[float, bool]] = {}
         self._stopping = asyncio.Event()
         self._stopped = asyncio.Event()
         # job_id -> Popen for supervised jobs; absent => re-attached job
@@ -182,6 +194,8 @@ class Daemon:
             writer.write(encode({"ok": False, "error": "invalid JSON"}))
             return True
         op = req.get("op")
+        if op in _WAKE_OPS:
+            self._wake.set()  # the next admission pass runs now, not up to tick_s later
         try:
             if op == "submit":
                 await self._respond(writer, self.op_submit(req))
@@ -633,6 +647,8 @@ class Daemon:
         if job.state == WAITING:
             transition(self.db, job.id, CANCELLED, msg=who, ended_at=time.time(),
                        cause=models.CAUSE_CANCELLED, error=who)
+            self._terminal_event(job.id).set()  # `wait` and `logs --follow` on it return now
+            self._forget(job.id)
             return {"ok": True, "job_id": job.id, "state": CANCELLED}
         if job.state in (STARTING, RUNNING, RECLAIMING):
             if job.state == RECLAIMING:
@@ -653,10 +669,10 @@ class Daemon:
     async def op_wait(self, req: dict) -> dict:
         job_id = _job_id(req)
         timeout = req.get("timeout")
-        ev = self._ensure_terminal(job_id)
         job = self.db.get_job(job_id)
         if job is None:
             raise UnknownJob(job_id)
+        ev = self._ensure_terminal(job_id)
         if job.state not in TERMINAL:
             try:
                 await asyncio.wait_for(ev.wait(), timeout)
@@ -671,10 +687,26 @@ class Daemon:
     async def op_logs(self, writer, req: dict) -> bool:
         job_id = _job_id(req)
         job = self.db.get_job(job_id)
+        follow = bool(req.get("follow"))
+        if job is not None and not job.run_dir and follow:
+            # a queued job: block until it is admitted (run dir) or ends unrun, instead of
+            # answering "no log output yet" and having the client poll
+            while job is not None and not job.run_dir and job.state not in TERMINAL:
+                ev = self._ensure_started(job_id)
+                try:
+                    await asyncio.wait_for(ev.wait(), 5.0)
+                except TimeoutError:
+                    pass  # re-check the row (a path that set no event)
+                job = self.db.get_job(job_id)
+            if job is not None and not job.run_dir:  # cancelled or failed while waiting: nothing to stream
+                try:
+                    await self._respond(writer, {"ok": True, "done": True, "state": job.state})
+                except ConnectionError:
+                    return False
+                return True
         if job is None or not job.run_dir:
             await self._respond(writer, {"ok": False, "error": "no log output yet"})
             return True
-        follow = bool(req.get("follow"))
         tail = int(req.get("tail") or 100)
         base = Path(job.run_dir)
         try:
@@ -716,7 +748,12 @@ class Daemon:
                     writer.write(encode({"ok": True, "done": True}))
                     await writer.drain()
                     return True
-                await asyncio.sleep(self.tick_s * 2)
+                if not done:
+                    # new output is polled every tick_s * 2; the end of the job wakes this at once
+                    try:
+                        await asyncio.wait_for(self._ensure_terminal(job_id).wait(), self.tick_s * 2)
+                    except TimeoutError:
+                        pass
         except (ConnectionResetError, BrokenPipeError):
             return False
 
@@ -751,6 +788,7 @@ class Daemon:
         self._tick_task = asyncio.create_task(self._tick_loop())
         log.info("gpu-waitd %s on %s (db %s)", __version__, self.socket_path,
                  self.db_path)
+        _sd_notify(b"READY=1")  # Type=notify units start dependants only now
 
     async def run_forever(self):
         await self.start()
@@ -785,6 +823,8 @@ class Daemon:
             except asyncio.CancelledError:
                 pass
             self._tick_task = None
+        for pid in list(self._exit_fds):
+            self._unwatch_exit(pid)
         try:
             self.socket_path.unlink(missing_ok=True)
         except OSError:
@@ -820,7 +860,11 @@ class Daemon:
     async def _tick_loop(self):
         while not self._stopping.is_set():
             try:
-                await asyncio.sleep(self.tick_s)
+                try:
+                    await asyncio.wait_for(self._wake.wait(), self.tick_s)
+                except TimeoutError:
+                    pass
+                self._wake.clear()  # before the tick: a wake set during it runs the next one at once
                 self._tick()
             except asyncio.CancelledError:
                 break
@@ -935,6 +979,7 @@ class Daemon:
         self._reattached.discard(job.id)
         self._reclaim_since[job.id] = time.monotonic()
         transition(self.db, job.id, RECLAIMING, msg=msg)
+        self._wake.set()  # reclaim (and the admission behind it) on the next tick, not tick_s later
 
     def _kill_stragglers(self, job: Job) -> bool:
         """SIGTERM what the job left behind (anything still tagged with its id,
@@ -1032,11 +1077,14 @@ class Daemon:
 
         baseline = self._baseline_bytes if self._baseline_bytes is not None else used
         busy = sample.get("busy_percent")
-        for job in self._active("gpu"):
-            if job.state != RUNNING:
-                continue
+        running = [j for j in self._active("gpu") if j.state == RUNNING]
+        for job in running:
             if job.kind == "job":
-                delta = max(0, used - baseline)
+                # card-wide growth is this job's only while it runs alone; beside others (a
+                # resident LLM) it would book their VRAM as its peak, and predict_peak would then
+                # keep it from ever joining them again: use its own processes' fdinfo VRAM
+                delta = (max(0, used - baseline) if len(running) == 1
+                         else self._fd_vram.get(job.id, 0))
                 self._peaks[job.id] = max(self._peaks.get(job.id, 0), delta)
             if busy is not None:
                 self._account_busy(job.id, busy, mono)
@@ -1140,6 +1188,7 @@ class Daemon:
         self._terminal_event(job.id).set()
         log.info("job %s %s", job.id, end)
         self._after_terminal(job.id, end)
+        self._forget(job.id)
 
     # ---- admission
 
@@ -1534,6 +1583,7 @@ class Daemon:
                                  models.CAUSE_SPAWN_FAILED)
             return
         self.db.update_job(job.id, run_dir=str(run_dir))
+        self._ensure_started(job.id).set()
         if job.spec.room == "gpu" and self._sampler is not None:
             caps = self._sampler.caps()
             self.db.update_job(job.id, **caps)
@@ -1568,8 +1618,10 @@ class Daemon:
                        ended_at=time.time())
             self._terminal_event(job.id).set()
             self._after_terminal(job.id, FAILED)
+            self._forget(job.id)
             return
         self._procs[job.id] = proc
+        self._watch_exit(proc.pid)
         update = {"pid": proc.pid, "pgid": proc.pid, "started_at": now}
         if fp:
             update["fingerprint"] = fp
@@ -1695,9 +1747,15 @@ class Daemon:
         telemetry_block = {k: gpu.get(k) for k in
                            ("vram_used", "vram_total", "busy_percent", "temp_c", "junction_c", "mem_temp_c", "power_w")}
         running_jobs, queue = self._room_cards("gpu", now)
+        scanned = procs.scan(pdev=self._pdev, fd_cache=self._gpu_fd_cache)
         processes = [{"pid": pr.pid, "name": pr.comm, "vram_kib": pr.vram_kib, "gtt_kib": pr.gtt_kib,
                       "klass": pr.klass, "job_id": pr.job_id, "managed": pr.managed}
-                     for pr in procs.scan(pdev=self._pdev)]
+                     for pr in scanned]
+        fd_vram: dict[str, int] = {}
+        for pr in scanned:
+            if pr.job_id:
+                fd_vram[pr.job_id] = fd_vram.get(pr.job_id, 0) + pr.vram_kib * 1024
+        self._fd_vram = fd_vram
         idle_holders = [{"id": j.id, "cmd": " ".join(j.spec.cmd or []),
                          **self._usage_payload(j)}
                         for j in self._active("gpu")
@@ -1807,6 +1865,7 @@ class Daemon:
                     continue
                 if job.pid and runner.pid_alive(job.pid):
                     self._reattached.add(job.id)
+                    self._watch_exit(job.pid)
                     self.db.add_event(job.id, RUNNING,
                                       f"daemon restarted; re-attached to pid {job.pid}")
                 else:
@@ -1823,6 +1882,7 @@ class Daemon:
         self.db.update_job(job.id, state=end, ended_at=time.time(), error=msg, cause=cause)
         self.db.add_event(job.id, end, msg)
         self._terminal_event(job.id).set()
+        self._forget(job.id)
 
     # ---- helpers
 
@@ -1881,6 +1941,72 @@ class Daemon:
 
     def _terminal_event(self, job_id: str) -> asyncio.Event:
         return self._ensure_terminal(job_id)
+
+    def _ensure_started(self, job_id: str) -> asyncio.Event:
+        if job_id not in self._started:
+            self._started[job_id] = asyncio.Event()
+        return self._started[job_id]
+
+    def _forget(self, job_id: str):
+        """Drop a terminal job's in-memory state. Events were already set: their waiters hold
+        them; a later `wait` reads the terminal row from the db."""
+        ev = self._started.pop(job_id, None)
+        if ev is not None:
+            ev.set()  # a `logs --follow` still waiting for admission sees the end
+        self._terminal.pop(job_id, None)
+        for d in (self._peaks, self._usage, self._cpu_usage, self._paused_at, self._paused_s,
+                  self._low_since, self._wall_guess, self._stragglers_termed, self._oom_at_start,
+                  self._cpu_notified, self._owner_gone, self._fd_vram, self._pss, self._reclaim_since,
+                  self._reclaim_info):
+            d.pop(job_id, None)
+        for st in (self._stragglers_killed, self._dep_notified, self._deadline_notified, self._deferred,
+                   self._owed, self._thermal_notified, self._reclaim_warned):
+            st.discard(job_id)
+        if job_id in self._preempted:  # a SIGSTOPped job that ended: never SIGCONT its (reusable) pgid
+            self._preempted.remove(job_id)
+
+    def _watch_exit(self, pid: int):
+        """Wake the tick the moment a job leader exits (pidfd readable), so its reclaim and
+        the next admission do not wait for the periodic tick. Best effort: the tick still polls."""
+        try:
+            fd = os.pidfd_open(pid)
+            loop = asyncio.get_running_loop()
+        except (AttributeError, OSError, RuntimeError):
+            return
+        self._exit_fds[pid] = fd
+
+        def exited():
+            self._unwatch_exit(pid)
+            self._wake.set()
+        loop.add_reader(fd, exited)
+
+    def _unwatch_exit(self, pid: int):
+        fd = self._exit_fds.pop(pid, None)
+        if fd is None:
+            return
+        try:
+            asyncio.get_running_loop().remove_reader(fd)
+        except RuntimeError:
+            pass
+        os.close(fd)
+
+
+_WAKE_OPS = frozenset({"submit", "cancel", "resume", "set", "release"})
+
+
+def _sd_notify(msg: bytes):
+    """sd_notify(3) without libsystemd: tell a Type=notify unit's manager we are ready."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_CLOEXEC) as s:
+            s.connect(addr)
+            s.sendall(msg)
+    except OSError:
+        log.warning("sd_notify to %s failed", addr)
 
 
 def _describe(job: Job) -> dict:
