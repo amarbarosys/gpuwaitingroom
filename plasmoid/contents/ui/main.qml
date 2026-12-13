@@ -129,16 +129,30 @@ PlasmoidItem {
                     { letter: "V", value: root.usedFraction, warn: 0.8, crit: 0.95 },
                     { letter: "R", value: root.memFraction, warn: 0.8, crit: 0.92 }
                 ]
-                delegate: Gauge {
+                delegate: RowLayout {
                     required property var modelData
                     Layout.fillHeight: true
-                    Layout.preferredWidth: compactRoot.height - 4  // not `height`: implicitWidth would loop on the layout
-                    compact: true
-                    thickness: Math.max(2, height * 0.14)
-                    value: modelData.value
-                    warnAt: modelData.warn
-                    critAt: modelData.crit
-                    centerText: modelData.letter
+                    spacing: 2
+                    Gauge {
+                        Layout.fillHeight: true
+                        Layout.preferredWidth: compactRoot.height - 4  // not `height`: implicitWidth would loop on the layout
+                        compact: true
+                        thickness: Math.max(2, height * 0.14)
+                        value: modelData.value
+                        warnAt: modelData.warn
+                        critAt: modelData.crit
+                        centerText: modelData.letter
+                    }
+                    // the number itself, readable at panel height
+                    Text {
+                        Layout.alignment: Qt.AlignVCenter
+                        text: Math.round(modelData.value * 100) + "%"
+                        color: Util.levelColor(modelData.value, modelData.warn, modelData.crit, root.tok)
+                        font.family: Tk.monoFamily
+                        font.bold: true
+                        font.pixelSize: Math.max(11, (compactRoot.height - 4) * 0.5)
+                        font.features: { "tnum": 1 }
+                    }
                 }
             }
 
@@ -201,8 +215,8 @@ PlasmoidItem {
         Layout.minimumWidth: Kirigami.Units.gridUnit * 20
         Layout.minimumHeight: Kirigami.Units.gridUnit * 18
         // wide enough for the GPU and CPU queues side by side
-        Layout.preferredWidth: Kirigami.Units.gridUnit * 42
-        Layout.preferredHeight: Kirigami.Units.gridUnit * 28
+        Layout.preferredWidth: Kirigami.Units.gridUnit * 60
+        Layout.preferredHeight: Kirigami.Units.gridUnit * 46
 
         Rectangle {
             anchors.fill: parent
