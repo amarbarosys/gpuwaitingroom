@@ -145,7 +145,8 @@ class CpuSampler:
 
     def __init__(self, proc_root: str = "/proc", sys_root: str = "/sys"):
         self.proc_root = proc_root
-        self.hwmon = _find_hwmon("k10temp", f"{sys_root}/class/hwmon")
+        self.hwmon = (_find_hwmon("k10temp", f"{sys_root}/class/hwmon")
+                      or _find_hwmon("coretemp", f"{sys_root}/class/hwmon"))  # Intel: "Package id 0"
         self.rapl = _rapl_dir(f"{sys_root}/class/powercap")
         self.cpufreq = Path(f"{sys_root}/devices/system/cpu")
         self.ncpu = os.cpu_count() or 1
@@ -153,15 +154,24 @@ class CpuSampler:
         self._prev_energy: tuple[float, int] | None = None
         self._prev_procs: dict[int, int] = {}
         self._prev_t: float | None = None
+        self._temp_inputs: dict[str, str] | None = None  # label -> tempN_input path
 
     def _temps(self) -> dict[str, float]:
+        """Tctl / Package id 0 and Tccd* only. Labels are fixed, so they are read once;
+        each coretemp input is an MSR read on its core, and reading all ~20 every
+        sample woke every core for numbers nothing shows."""
         if self.hwmon is None:
             return {}
+        if self._temp_inputs is None:
+            self._temp_inputs = {}
+            for label_file in sorted(self.hwmon.glob("temp*_label")):
+                label = (_read(label_file) or "").strip()
+                if label in ("Tctl", "Package id 0") or label.startswith("Tccd"):
+                    self._temp_inputs[label] = str(label_file).replace("_label", "_input")
         out = {}
-        for label_file in sorted(self.hwmon.glob("temp*_label")):
-            label = (_read(label_file) or "").strip()
-            milli = _int(str(label_file).replace("_label", "_input"))
-            if label and milli is not None:
+        for label, path in self._temp_inputs.items():
+            milli = _int(path)
+            if milli is not None:
                 out[label] = round(milli / 1000, 1)
         return out
 
@@ -204,7 +214,7 @@ class CpuSampler:
             "busy_percent": busy("cpu"),
             "per_cpu": [busy(f"cpu{i}") for i in range(self.ncpu)],
             "freq_ghz": self._freq_ghz(),
-            "tctl_c": temps.get("Tctl"),
+            "tctl_c": temps.get("Tctl", temps.get("Package id 0")),
             "tccd_c": [v for k, v in sorted(temps.items()) if k.startswith("Tccd")],
             "power_w": self._power_w(now),
             "load": [float(x) for x in load] if len(load) == 3 else None,
