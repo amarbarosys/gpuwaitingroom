@@ -133,6 +133,13 @@ class TestLifecycle:
             assert resp["state"] == CANCELLED
             got = (await client.request("status", job_id=victim["job_id"]))["job"]
             assert got["state"] == CANCELLED
+            # wait / follow on a job cancelled while queued must return, not hang
+            waited = await asyncio.wait_for(
+                client.request("wait", job_id=victim["job_id"]), 3)
+            assert waited["state"] == CANCELLED
+            msgs = await asyncio.wait_for(
+                client.stream("logs", job_id=victim["job_id"], follow=True), 3)
+            assert msgs[-1].get("done")
             await d.stop()
         run(scenario())
 
@@ -147,6 +154,9 @@ class TestLifecycle:
             jid = r["job_id"]
             job = await wait_state(client, jid, RUNNING)
             pgid = job["pgid"]
+            deadline = time.monotonic() + 5  # admission is immediate now: sh may not have forked yet
+            while time.monotonic() < deadline and len(runner.pids_in_group(pgid)) < 2:
+                await asyncio.sleep(0.02)
             assert len(runner.pids_in_group(pgid)) >= 2  # bash + sleep
             ended = await wait_terminal(client, jid, timeout=15)
             assert ended["state"] == FAILED

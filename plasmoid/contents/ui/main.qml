@@ -115,6 +115,14 @@ PlasmoidItem {
             onClicked: root.expanded = !root.expanded
         }
 
+        TextMetrics {
+            id: twoDigits
+            text: "00"
+            font.family: Tk.monoFamily
+            font.bold: true
+            font.pixelSize: Math.max(11, (compactRoot.height - 4) * 0.5)
+        }
+
         RowLayout {
             id: compactRow
             anchors.fill: parent
@@ -129,16 +137,33 @@ PlasmoidItem {
                     { letter: "V", value: root.usedFraction, warn: 0.8, crit: 0.95 },
                     { letter: "R", value: root.memFraction, warn: 0.8, crit: 0.92 }
                 ]
-                delegate: Gauge {
+                delegate: RowLayout {
                     required property var modelData
                     Layout.fillHeight: true
-                    Layout.preferredWidth: compactRoot.height - 4  // not `height`: implicitWidth would loop on the layout
-                    compact: true
-                    thickness: Math.max(2, height * 0.14)
-                    value: modelData.value
-                    warnAt: modelData.warn
-                    critAt: modelData.crit
-                    centerText: modelData.letter
+                    spacing: 2
+                    Gauge {
+                        Layout.fillHeight: true
+                        Layout.preferredWidth: compactRoot.height - 4  // not `height`: implicitWidth would loop on the layout
+                        compact: true
+                        thickness: Math.max(2, height * 0.14)
+                        value: modelData.value
+                        warnAt: modelData.warn
+                        critAt: modelData.crit
+                        centerText: modelData.letter
+                    }
+                    // the number itself, readable at panel height. No "%": the ring says it is a share,
+                    // and a fixed two-digit slot stops the whole panel shifting when 9 becomes 10
+                    Text {
+                        Layout.alignment: Qt.AlignVCenter
+                        Layout.minimumWidth: twoDigits.advanceWidth
+                        horizontalAlignment: Text.AlignRight
+                        text: Math.round(modelData.value * 100)
+                        color: Util.levelColor(modelData.value, modelData.warn, modelData.crit, root.tok)
+                        font.family: Tk.monoFamily
+                        font.bold: true
+                        font.pixelSize: Math.max(11, (compactRoot.height - 4) * 0.5)
+                        font.features: { "tnum": 1 }
+                    }
                 }
             }
 
@@ -148,7 +173,7 @@ PlasmoidItem {
                 spacing: 0
                 Repeater {
                     model: [
-                        { tag: "C", temp: root.cpuTemp, warn: 0.80, crit: 0.87 },  // 7800X3D throttles at 89
+                        { tag: "C", temp: root.cpuTemp, warn: 0.85, crit: 0.95 },  // desktop Intel throttles at 100
                         { tag: "G", temp: root.gpuTemp, warn: 0.90, crit: 1.00 }   // junction; red from 85 by scale
                     ]
                     delegate: Text {
@@ -188,9 +213,17 @@ PlasmoidItem {
                 font.bold: true
             }
 
+            // jobs running now (both rooms), then jobs waiting: "▶1 +2"
+            PlasmaComponents3.Label {
+                visible: root.allRunning.length > 0
+                text: "▶" + root.allRunning.length
+                color: Kirigami.Theme.positiveTextColor
+                font.bold: true
+            }
+
             PlasmaComponents3.Label {
                 visible: root.queueDepth + root.cpuQueue.length > 0
-                text: root.queueDepth + root.cpuQueue.length
+                text: "+" + (root.queueDepth + root.cpuQueue.length)
                 color: Kirigami.Theme.neutralTextColor
                 font.bold: true
             }
@@ -201,8 +234,8 @@ PlasmoidItem {
         Layout.minimumWidth: Kirigami.Units.gridUnit * 20
         Layout.minimumHeight: Kirigami.Units.gridUnit * 18
         // wide enough for the GPU and CPU queues side by side
-        Layout.preferredWidth: Kirigami.Units.gridUnit * 42
-        Layout.preferredHeight: Kirigami.Units.gridUnit * 28
+        Layout.preferredWidth: Kirigami.Units.gridUnit * 60
+        Layout.preferredHeight: Kirigami.Units.gridUnit * 46
 
         Rectangle {
             anchors.fill: parent

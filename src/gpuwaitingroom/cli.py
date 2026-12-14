@@ -140,6 +140,11 @@ def _follow_logs(socket_path, job_id: str, since_end: bool = False, offsets: dic
         except RPCError as exc:
             if str(exc) != "no log output yet":
                 raise
+            # an older daemon answers this for a job that ended without ever running
+            # (cancelled or failed while waiting); polling on would never end
+            state = Client(socket_path).request("status", job_id=job_id)["job"]["state"]
+            if state in TERMINAL_STATES:
+                return
             time.sleep(0.2)
 
 
@@ -356,7 +361,7 @@ def cmd_run(client: Client, socket_path, args: argparse.Namespace) -> int:
                 time.sleep(LOG_RESUME_S)
         result = wait_resilient(socket_path, job_id)
     except KeyboardInterrupt:
-        return _cancel_owned(socket_path, job_id, ClientExit("SIGINT", 128 + signal.SIGINT))
+        return _cancel_owned(socket_path, job_id, ClientExit("SIGINT", 128 + signal.SIGINT, signal.SIGINT))
     except ClientExit as exc:
         return _cancel_owned(socket_path, job_id, exc)
     if args.json:
@@ -370,23 +375,28 @@ def cmd_run(client: Client, socket_path, args: argparse.Namespace) -> int:
         print(msg, file=sys.stderr)
     exit_code = result.get("exit_code")
     if exit_code is not None:
-        return exit_code
+        # Popen reports a job killed by signal N as -N; as a process status that is 256-N
+        # (SIGTERM: 241), which no caller reads as a signal. Use the shell's 128+N.
+        return 128 - exit_code if exit_code < 0 else exit_code
     return 0 if state == "succeeded" else 1
 
 
 LOG_RESUMES, LOG_RESUME_S = 60, 1.0
+TERMINAL_STATES = ("succeeded", "failed", "cancelled")
+CANCEL_WAIT_S = 30.0  # a cancelled `run` waits this long for its job to end and the card to be reclaimed
 
 
 class ClientExit(Exception):
     """This `run` client is going away; carries the exit code to use."""
 
-    def __init__(self, why: str, code: int):
+    def __init__(self, why: str, code: int, signum: int | None = None):
         super().__init__(why)
         self.code = code
+        self.signum = signum
 
 
 def _raise_client_exit(signum, frame):
-    raise ClientExit(signal.Signals(signum).name, 128 + signum)
+    raise ClientExit(signal.Signals(signum).name, 128 + signum, signum)
 
 
 def _cancel_owned(socket_path, job_id: str, exc: ClientExit) -> int:
@@ -396,13 +406,28 @@ def _cancel_owned(socket_path, job_id: str, exc: ClientExit) -> int:
     who = f"{os.environ.get('GPUWR_CLIENT', 'cli')} run (client exited: {exc})"
     try:
         state = Client(socket_path).request("cancel", job_id=job_id, client=who)["state"]
+        if state not in TERMINAL_STATES:
+            # stay until the job is gone and its VRAM reclaimed: a unit stopped through this
+            # client (systemctl stop) is then really stopped, and a restart is admitted at once
+            try:
+                state = Client(socket_path).request("wait", job_id=job_id, timeout=CANCEL_WAIT_S)["state"]
+            except RPCError:
+                pass  # wait timed out: report "cancelling"
         msg = f"gpu-wait: {exc}; job {job_id} {state}"
+    except KeyboardInterrupt:
+        msg = f"gpu-wait: {exc}; job {job_id} cancelling (interrupted)"
     except (OSError, RPCError) as err:
         msg = f"gpu-wait: {exc}; FAILED to cancel job {job_id} ({err}): gpu-wait cancel {job_id}"
     try:
         print(msg, file=sys.stderr)
+        sys.stderr.flush()
     except OSError:
         pass
+    if exc.signum is not None:
+        # die by the signal itself: the caller sees 128+N either way, and systemd counts
+        # SIGTERM/SIGINT/SIGHUP as a clean stop where exit status 143 left the unit "failed"
+        signal.signal(exc.signum, signal.SIG_DFL)
+        os.kill(os.getpid(), exc.signum)
     return exc.code
 
 

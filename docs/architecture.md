@@ -131,6 +131,11 @@ SIGKILL → confirm nothing in `/proc/*/stat` carries the pgid (poll 5 s).
   **and** no new `/dev/kfd` holder appears (pids that did not hold it at
   baseline). Timeout → warning event (leftover pids, VRAM delta) and the queue
   proceeds; `--strict-reclaim` turns the timeout into a hold.
+- GPU use outside the queue is not a leftover: a new kfd holder with no job tag
+  whose cgroup is neither the daemon's nor a `gwr-*.scope`, and VRAM growth of
+  such processes since the baseline (DRM fdinfo), are ignored with an event.
+  A job that moves a child to another cgroup and clears its environment is
+  therefore not waited for.
 - Thermal hold: no admission while edge temp ≥ threshold (default 90 °C).
 - Admission deficit: if `estimated_vram_gb` is set and `total − used_now` is
   smaller, an `admitted_with_deficit` event is recorded and the job proceeds —

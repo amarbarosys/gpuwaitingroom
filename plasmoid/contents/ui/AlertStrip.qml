@@ -17,15 +17,28 @@ ColumnLayout {
     property var recent: []     // alerts.log entries, newest first
     property real now: Date.now() / 1000
     property int recentMax: 3
+    property int recentMaxAgeS: 3600
 
     readonly property var recentShown: {
         var active = {}
         for (var i = 0; i < alerts.length; i++)
             active[alerts[i].title] = true
-        var out = []
-        for (var j = 0; j < recent.length && out.length < recentMax; j++)
-            if (!active[recent[j].title])
-                out.push(recent[j])
+        // one row per title (newest time, repeat count), nothing older than recentMaxAgeS:
+        // three "RAM pressure" lines from an hour ago said nothing about the box now
+        var out = [], seen = {}
+        for (var j = 0; j < recent.length; j++) {
+            var e = recent[j]
+            if (active[e.title] || now - e.t > recentMaxAgeS)
+                continue
+            if (seen[e.title]) {
+                seen[e.title].count += 1
+                continue
+            }
+            if (out.length >= recentMax)
+                continue
+            seen[e.title] = { t: e.t, title: e.title, urgent: e.urgent, count: 1 }
+            out.push(seen[e.title])
+        }
         return out
     }
 
@@ -93,7 +106,7 @@ ColumnLayout {
                 maximumLineCount: 1
                 font: Kirigami.Theme.smallFont
                 color: strip.tok.text2
-                text: row.modelData.title
+                text: row.modelData.title + (row.modelData.count > 1 ? " ×" + row.modelData.count : "")
             }
             PlasmaComponents3.Label {
                 text: Util.formatShort(strip.now - row.modelData.t) + " ago"

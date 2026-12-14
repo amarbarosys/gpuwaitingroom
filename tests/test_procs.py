@@ -189,3 +189,14 @@ def test_scan_reports_gtt_separately(tmp_path):
               {0: "drm-client-id: 7\ndrm-memory-vram: 1024 KiB\ndrm-memory-gtt: 512 KiB\n"})
     (info,) = procs.scan(str(tmp_path))
     assert (info.vram_kib, info.gtt_kib) == (1024, 512)
+
+
+def test_display_only_client_is_desktop_and_compute_client_is_not(tmp_path):
+    """A browser holds only a render node: desktop. An unknown program on /dev/kfd computes
+    outside the queue: other."""
+    _make_pid(tmp_path, 500, "firefox", ["firefox"], {}, {0: "/dev/dri/renderD128"},
+              {0: "drm-memory-vram: 2048 KiB\ndrm-client-id: 1\n"})
+    _make_pid(tmp_path, 600, "mytool", ["mytool"], {}, {0: "/dev/dri/renderD128", 1: "/dev/kfd"},
+              {0: "drm-memory-vram: 4096 KiB\ndrm-client-id: 2\n"})
+    by = {p.comm: p.klass for p in procs.scan(str(tmp_path))}
+    assert by == {"firefox": "desktop", "mytool": "other"}

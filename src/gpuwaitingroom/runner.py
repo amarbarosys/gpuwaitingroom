@@ -49,7 +49,9 @@ def pids_in_group(pgid: int) -> list[int]:
 
 
 def pgid_alive(pgid: int) -> bool:
-    return bool(pids_in_group(pgid))
+    """A live member in the group. Zombies do not count: they hold no memory or fds,
+    and an unreaped leader zombie kept stop_group waiting out its whole grace."""
+    return any(s["pgrp"] == pgid and s["state"] != "Z" for s in _proc_scan().values())
 
 
 def pid_alive(pid: int) -> bool:

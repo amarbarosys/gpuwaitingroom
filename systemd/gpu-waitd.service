@@ -1,12 +1,16 @@
 [Unit]
 Description=GPU Waiting Room scheduler daemon (RX 7900 XTX admission queue)
-After=default.target
 
 [Service]
-Type=simple
+# gpu-waitd sends READY=1 once its socket listens: units ordered After=gpu-waitd
+# (an inference server, say) start only then, with no ExecStartPost polling loop
+Type=notify
 ExecStart=%h/.local/bin/gpu-waitd
 Restart=on-failure
 RestartSec=2
+# stop or restart signals the daemon only: running jobs stay alive and the next
+# daemon re-attaches them (docs/architecture.md, recovery)
+KillMode=process
 Environment=HSA_OVERRIDE_GFX_VERSION=11.0.0
 
 [Install]

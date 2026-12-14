@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import os
+import time
 from dataclasses import dataclass
 
 _GPU_FD_MARKERS = ("/dev/dri/", "/dev/kfd")
+# a pid seen without a GPU fd is re-checked this often when scan() gets an fd_cache
+GPU_FD_RECHECK_S = 10.0
 
 _DESKTOP_COMMS = frozenset(
     {"plasmashell", "kwin", "kwin_wayland", "Xwayland", "kded", "kded6", "systemsettings", "ksmserver"}
@@ -57,6 +60,21 @@ def _has_gpu_fd(proc_dir: str, pid_entry: str) -> bool:
                     return True
     except OSError:
         return False
+    return False
+
+
+def _has_kfd(proc_dir: str, pid_entry: str) -> bool:
+    """True when the process holds /dev/kfd, the compute device (ROCm, HIP, OpenCL)."""
+    try:
+        with os.scandir(os.path.join(proc_dir, pid_entry, "fd")) as it:
+            for fd_entry in it:
+                try:
+                    if os.readlink(fd_entry.path).endswith("/dev/kfd"):
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
     return False
 
 
@@ -145,6 +163,8 @@ def _gpu_memory_kib(proc_dir: str, pid_entry: str, seen: set, pdev: str | None) 
                 text = f.read()
         except OSError:
             continue
+        if "drm-" not in text:  # most fds of a GPU process are not DRM clients: skip the parse
+            continue
         client_pdev, client_id, v = _client_memory(text, "vram")
         if pdev is not None and client_pdev is not None and client_pdev != pdev:
             continue
@@ -157,12 +177,16 @@ def _gpu_memory_kib(proc_dir: str, pid_entry: str, seen: set, pdev: str | None) 
     return vram, gtt
 
 
-def scan(proc_root: str = "/proc", pdev: str | None = None) -> list[ProcInfo]:
+def scan(proc_root: str = "/proc", pdev: str | None = None,
+         fd_cache: dict[int, tuple[float, bool]] | None = None) -> list[ProcInfo]:
     """Scan proc_root for processes holding VRAM via DRM fdinfo accounting.
 
     `pdev` (PCI address, e.g. "0000:03:00.0") limits the scan to one GPU.
     Cost guard: fdinfo is only read for pids that hold an open fd pointing at
     /dev/dri/* or /dev/kfd; fdinfo of non-GPU processes is skipped entirely.
+    `fd_cache` (pid -> (monotonic, holds GPU fd), kept by the caller across scans)
+    skips the fd walk of a pid found without a GPU fd for GPU_FD_RECHECK_S: the walk
+    readlinks every fd of every process and was most of the daemon's idle CPU.
     """
     results: list[ProcInfo] = []
     try:
@@ -171,8 +195,21 @@ def scan(proc_root: str = "/proc", pdev: str | None = None) -> list[ProcInfo]:
         return results
 
     seen: set = set()
+    now = time.monotonic()
+    if fd_cache is not None:
+        live = {int(e) for e in pid_entries}
+        for gone in [k for k in fd_cache if k not in live]:
+            del fd_cache[gone]
     for pid_entry in pid_entries:
-        if not _has_gpu_fd(proc_root, pid_entry):
+        if fd_cache is not None:
+            hit = fd_cache.get(int(pid_entry))
+            if hit is not None and not hit[1] and now - hit[0] < GPU_FD_RECHECK_S:
+                continue
+            has = _has_gpu_fd(proc_root, pid_entry)
+            fd_cache[int(pid_entry)] = (now, has)
+            if not has:
+                continue
+        elif not _has_gpu_fd(proc_root, pid_entry):
             continue
         vram_kib, gtt_kib = _gpu_memory_kib(proc_root, pid_entry, seen, pdev)
         if vram_kib <= 0:
@@ -180,6 +217,9 @@ def scan(proc_root: str = "/proc", pdev: str | None = None) -> list[ProcInfo]:
         comm = _read_comm(proc_root, pid_entry)
         cmdline = _read_cmdline(proc_root, pid_entry)
         job_id = _read_job_id(proc_root, pid_entry)
+        klass = classify(comm, cmdline)
+        if klass == "other" and not _has_kfd(proc_root, pid_entry):
+            klass = "desktop"  # display client only (a browser, a chat app): nothing the queue should own
         results.append(
             ProcInfo(
                 pid=int(pid_entry),
@@ -187,7 +227,7 @@ def scan(proc_root: str = "/proc", pdev: str | None = None) -> list[ProcInfo]:
                 cmdline=cmdline,
                 vram_kib=vram_kib,
                 gtt_kib=gtt_kib,
-                klass=classify(comm, cmdline),
+                klass=klass,
                 job_id=job_id,
                 managed=job_id is not None,
             )
@@ -195,6 +235,11 @@ def scan(proc_root: str = "/proc", pdev: str | None = None) -> list[ProcInfo]:
 
     results.sort(key=lambda p: p.vram_kib, reverse=True)
     return results
+
+
+def job_of(pid: int, proc_root: str = "/proc") -> str | None:
+    """Job id a process is tagged with (GPU_WAITING_ROOM_JOB in its environment), or None."""
+    return _read_job_id(proc_root, str(pid))
 
 
 def job_pids(job_id: str, proc_root: str = "/proc") -> list[int]:
