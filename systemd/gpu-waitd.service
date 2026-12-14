@@ -8,6 +8,9 @@ Type=notify
 ExecStart=%h/.local/bin/gpu-waitd
 Restart=on-failure
 RestartSec=2
+# stop or restart signals the daemon only: running jobs stay alive and the next
+# daemon re-attaches them (docs/architecture.md, recovery)
+KillMode=process
 Environment=HSA_OVERRIDE_GFX_VERSION=11.0.0
 
 [Install]

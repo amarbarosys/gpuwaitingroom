@@ -285,3 +285,11 @@ class TestDisabledTelemetry:
             await d.stop()
 
         run(scenario())
+
+
+def test_unit_keeps_jobs_across_restart():
+    """Without KillMode=process systemd kills the whole cgroup on restart: every job dies
+    before the new daemon can re-attach it."""
+    from pathlib import Path
+    unit = (Path(__file__).parent.parent / "systemd" / "gpu-waitd.service").read_text()
+    assert "\nKillMode=process\n" in unit
