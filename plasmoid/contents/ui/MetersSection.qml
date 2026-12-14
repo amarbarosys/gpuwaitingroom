@@ -90,8 +90,7 @@ ColumnLayout {
             gauge.unitText: meters.cpu && meters.cpu.freq_ghz ? meters.cpu.freq_ghz.toFixed(1) + " GHz" : ""
             gauge.warnAt: 0.85
             gauge.segments: meters.seg(function (j) { return j.cpu ? j.cpu.cores_now : 0 }, meters.ncpu)
-            sub: Util.formatTemp(meters.cpu ? meters.cpu.tctl_c : null) + " · "
-                 + Util.formatPower(meters.cpu ? meters.cpu.power_w : null)
+            sub: Util.tempPower(meters.cpu ? meters.cpu.tctl_c : null, meters.cpu ? meters.cpu.power_w : null)
         }
         Meter {
             gauge.label: "GPU"
@@ -99,8 +98,8 @@ ColumnLayout {
             gauge.centerText: Util.formatPercent(meters.telemetry ? meters.telemetry.busy_percent : null)
             gauge.unitText: "busy"
             gauge.critAt: meters.thermalHold ? 0 : 2
-            sub: Util.formatTemp(meters.telemetry ? meters.telemetry.temp_c : null) + " · "
-                 + Util.formatPower(meters.telemetry ? meters.telemetry.power_w : null)
+            sub: Util.tempPower(meters.telemetry ? meters.telemetry.temp_c : null,
+                                meters.telemetry ? meters.telemetry.power_w : null)
                  + (meters.thermalHold ? " · thermal hold" : "")
         }
         Meter {

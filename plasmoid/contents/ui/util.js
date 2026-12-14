@@ -100,3 +100,13 @@ function jobColor(i, dark) {
 function frac(v, total) {
     return v && total ? Math.max(0, Math.min(1, v / total)) : 0
 }
+
+// "30°C · 65 W" from what is known; an unreadable sensor is left out instead of shown as "?"
+function tempPower(temp, power) {
+    var out = []
+    if (temp !== null && temp !== undefined)
+        out.push(formatTemp(temp))
+    if (power !== null && power !== undefined)
+        out.push(formatPower(power))
+    return out.join(" · ")
+}
