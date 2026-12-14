@@ -115,6 +115,14 @@ PlasmoidItem {
             onClicked: root.expanded = !root.expanded
         }
 
+        TextMetrics {
+            id: twoDigits
+            text: "00"
+            font.family: Tk.monoFamily
+            font.bold: true
+            font.pixelSize: Math.max(11, (compactRoot.height - 4) * 0.5)
+        }
+
         RowLayout {
             id: compactRow
             anchors.fill: parent
@@ -143,10 +151,13 @@ PlasmoidItem {
                         critAt: modelData.crit
                         centerText: modelData.letter
                     }
-                    // the number itself, readable at panel height
+                    // the number itself, readable at panel height. No "%": the ring says it is a share,
+                    // and a fixed two-digit slot stops the whole panel shifting when 9 becomes 10
                     Text {
                         Layout.alignment: Qt.AlignVCenter
-                        text: Math.round(modelData.value * 100) + "%"
+                        Layout.minimumWidth: twoDigits.advanceWidth
+                        horizontalAlignment: Text.AlignRight
+                        text: Math.round(modelData.value * 100)
                         color: Util.levelColor(modelData.value, modelData.warn, modelData.crit, root.tok)
                         font.family: Tk.monoFamily
                         font.bold: true
@@ -162,7 +173,7 @@ PlasmoidItem {
                 spacing: 0
                 Repeater {
                     model: [
-                        { tag: "C", temp: root.cpuTemp, warn: 0.80, crit: 0.87 },  // 7800X3D throttles at 89
+                        { tag: "C", temp: root.cpuTemp, warn: 0.85, crit: 0.95 },  // desktop Intel throttles at 100
                         { tag: "G", temp: root.gpuTemp, warn: 0.90, crit: 1.00 }   // junction; red from 85 by scale
                     ]
                     delegate: Text {
@@ -202,9 +213,17 @@ PlasmoidItem {
                 font.bold: true
             }
 
+            // jobs running now (both rooms), then jobs waiting: "▶1 +2"
+            PlasmaComponents3.Label {
+                visible: root.allRunning.length > 0
+                text: "▶" + root.allRunning.length
+                color: Kirigami.Theme.positiveTextColor
+                font.bold: true
+            }
+
             PlasmaComponents3.Label {
                 visible: root.queueDepth + root.cpuQueue.length > 0
-                text: root.queueDepth + root.cpuQueue.length
+                text: "+" + (root.queueDepth + root.cpuQueue.length)
                 color: Kirigami.Theme.neutralTextColor
                 font.bold: true
             }

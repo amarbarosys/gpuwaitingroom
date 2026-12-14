@@ -3,7 +3,7 @@
     "Id": "org.amarbaro.gpuwaitingroom",
     "Name": "GPU Waiting Room",
     "Description": "Live AI GPU activity: VRAM usage, processes, and job queue",
-    "Version": "0.3.4",
+    "Version": "0.3.5",
     "Category": "System Information",
     "License": "Apache-2.0",
     "Authors": [
