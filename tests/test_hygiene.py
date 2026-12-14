@@ -159,6 +159,34 @@ class TestReclaimAndPeak:
 
         run(scenario())
 
+    def test_gpu_use_outside_the_queue_does_not_hold_reclaim(self, tmp_path, monkeypatch):
+        """A program that opens the GPU outside the queue while a job runs (pid 1 stands in:
+        another cgroup, no job tag) and its VRAM are not the job's leftovers."""
+        holders = {"value": set()}
+        monkeypatch.setattr(telemetry, "kfd_holder_pids", lambda *a, **kw: holders["value"])
+        device = make_fake_card(tmp_path, vram_used=2_000_000)
+
+        async def scenario():
+            d = boot(tmp_path, card_dir=str(device), reclaim_timeout_s=30.0)
+            outside = {"vram": 0}
+            d._outside_vram = lambda: outside["vram"]
+            await d.start()
+            client = AsyncClient(tmp_path / "gw.sock")
+            await wait_baseline(d)
+            holders["value"] = {1}
+            outside["vram"] = 3 * 1024**3
+            _write(device / "mem_info_vram_used", d._baseline_bytes + 3 * 1024**3)
+
+            r = await client.request("submit", spec={"cmd": ["sh", "-c", "sleep 0.05"], "client": "test"})
+            ended = await asyncio.wait_for(wait_terminal(client, r["job_id"]), 5)
+            assert ended["state"] == SUCCEEDED
+            events = (await client.request("status", job_id=r["job_id"]))["events"]
+            assert any("outside the queue ignored: pids [1], 3.00 GB" in e["msg"] for e in events)
+            assert not any("reclaim timeout" in e["msg"] for e in events)
+            await d.stop()
+
+        run(scenario())
+
     def test_strict_reclaim_holds_instead_of_proceeding(self, tmp_path, monkeypatch):
         holders = {"value": set()}
         monkeypatch.setattr(telemetry, "kfd_holder_pids", lambda *a, **kw: holders["value"])

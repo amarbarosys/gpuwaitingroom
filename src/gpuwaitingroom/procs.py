@@ -219,6 +219,11 @@ def scan(proc_root: str = "/proc", pdev: str | None = None,
     return results
 
 
+def job_of(pid: int, proc_root: str = "/proc") -> str | None:
+    """Job id a process is tagged with (GPU_WAITING_ROOM_JOB in its environment), or None."""
+    return _read_job_id(proc_root, str(pid))
+
+
 def job_pids(job_id: str, proc_root: str = "/proc") -> list[int]:
     """Every process still carrying GPU_WAITING_ROOM_JOB=job_id.
 

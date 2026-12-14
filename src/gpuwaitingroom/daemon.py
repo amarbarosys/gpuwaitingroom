@@ -139,6 +139,8 @@ class Daemon:
         self._collecting_baseline = True
         self._idle_since: float | None = None
         self._kfd_baseline: set[int] = set()
+        self._outside_base = 0  # VRAM held outside the queue when the baseline was measured
+        self._own_cgroup = cpu.cgroup_dir(os.getpid())
         self._peaks: dict[str, float] = {}
         # job_id -> {"busy_sum", "n", "idle_s", "idle_since"} while running;
         # in memory only, so a daemon restart restarts the count
@@ -1072,6 +1074,7 @@ class Daemon:
             if len(self._baseline_samples) >= 10:
                 self._baseline_bytes = telemetry.median(self._baseline_samples)
                 self._kfd_baseline = telemetry.kfd_holder_pids()
+                self._outside_base = self._outside_vram()
                 self._collecting_baseline = False
                 self._baseline_samples = []
 
@@ -1131,6 +1134,19 @@ class Daemon:
         holders = telemetry.kfd_holder_pids()
         leftovers = holders - self._kfd_baseline
         ready = vram_ok and not leftovers
+        if not ready:
+            # a GPU program started outside the queue while the job ran (a desktop app, a tool
+            # launched by hand) is not the job's leftover: waiting for it only burned the whole
+            # reclaim timeout before every next admission
+            outside = {p for p in leftovers if self._outside(p)}
+            grown = max(0, self._outside_vram() - self._outside_base)
+            leftovers -= outside
+            vram_ok = used <= self._baseline_bytes + config.RECLAIM_SLACK_BYTES + grown
+            ready = vram_ok and not leftovers
+            if ready:
+                self.db.add_event(job.id, RECLAIMING,
+                                  f"GPU use outside the queue ignored: pids {sorted(outside)}, "
+                                  f"{grown / 1024**3:.2f} GB")
         if ready:
             self._reclaim_info.pop(job.id, None)
         else:
@@ -1139,6 +1155,19 @@ class Daemon:
                 "vram_delta_gb": round(max(0, used - self._baseline_bytes) / 1024**3, 3),
             }
         return ready
+
+    def _outside(self, pid: int) -> bool:
+        """True for a process that provably is not a job's: no job tag, and a cgroup that is
+        neither the daemon's (unscoped jobs live there) nor a job scope. Unknown = not outside."""
+        d = cpu.cgroup_dir(pid)
+        if d is None or d == self._own_cgroup or d.name.startswith("gwr-"):
+            return False
+        return procs.job_of(pid) is None
+
+    def _outside_vram(self) -> int:
+        """Bytes of VRAM held by processes outside the queue (DRM fdinfo)."""
+        return sum(pr.vram_kib * 1024 for pr in procs.scan(pdev=self._pdev, fd_cache=self._gpu_fd_cache)
+                   if pr.job_id is None and self._outside(pr.pid))
 
     def _requeue(self, job: Job):
         """A preempted job's process is gone and the card reclaimed: same row, same spec, back to waiting. Its
