@@ -57,6 +57,7 @@ ColumnLayout {
         columns: meters.width >= Kirigami.Units.gridUnit * 17 ? 4 : 2
         columnSpacing: Kirigami.Units.largeSpacing
         rowSpacing: Kirigami.Units.largeSpacing
+        uniformCellWidths: true  // equal columns: the label lengths no longer push the rings off an even spacing
 
         component Meter: ColumnLayout {
             property alias gauge: g
@@ -64,12 +65,18 @@ ColumnLayout {
             Layout.fillWidth: true
             Layout.alignment: Qt.AlignTop
             spacing: 0
-            Gauge {
-                id: g
-                Layout.alignment: Qt.AlignHCenter
-                Layout.preferredWidth: Math.min(Kirigami.Units.gridUnit * 4.5,
-                                                (grid.width - grid.columnSpacing * (grid.columns - 1)) / grid.columns)
-                Layout.preferredHeight: Layout.preferredWidth
+            // The ring is square and must shrink in a narrow popup. Sizing it from the grid width inside the
+            // layout fed back into the grid ("recursive rearrange" warning), so a fixed-height slot holds it
+            // and the ring fits itself to the slot outside the layout pass.
+            Item {
+                Layout.fillWidth: true
+                Layout.preferredHeight: Kirigami.Units.gridUnit * 4.5
+                Gauge {
+                    id: g
+                    anchors.centerIn: parent
+                    width: Math.min(parent.width, parent.height)
+                    height: width
+                }
             }
             PlasmaComponents3.Label {
                 Layout.fillWidth: true
