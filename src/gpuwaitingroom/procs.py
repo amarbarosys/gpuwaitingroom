@@ -63,6 +63,21 @@ def _has_gpu_fd(proc_dir: str, pid_entry: str) -> bool:
     return False
 
 
+def _has_kfd(proc_dir: str, pid_entry: str) -> bool:
+    """True when the process holds /dev/kfd, the compute device (ROCm, HIP, OpenCL)."""
+    try:
+        with os.scandir(os.path.join(proc_dir, pid_entry, "fd")) as it:
+            for fd_entry in it:
+                try:
+                    if os.readlink(fd_entry.path).endswith("/dev/kfd"):
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return False
+
+
 def _read_comm(proc_dir: str, pid_entry: str) -> str:
     try:
         with open(os.path.join(proc_dir, pid_entry, "comm")) as f:
@@ -202,6 +217,9 @@ def scan(proc_root: str = "/proc", pdev: str | None = None,
         comm = _read_comm(proc_root, pid_entry)
         cmdline = _read_cmdline(proc_root, pid_entry)
         job_id = _read_job_id(proc_root, pid_entry)
+        klass = classify(comm, cmdline)
+        if klass == "other" and not _has_kfd(proc_root, pid_entry):
+            klass = "desktop"  # display client only (a browser, a chat app): nothing the queue should own
         results.append(
             ProcInfo(
                 pid=int(pid_entry),
@@ -209,7 +227,7 @@ def scan(proc_root: str = "/proc", pdev: str | None = None,
                 cmdline=cmdline,
                 vram_kib=vram_kib,
                 gtt_kib=gtt_kib,
-                klass=classify(comm, cmdline),
+                klass=klass,
                 job_id=job_id,
                 managed=job_id is not None,
             )
